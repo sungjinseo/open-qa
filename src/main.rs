@@ -46,6 +46,8 @@ enum Cmd {
         #[arg(long, default_value = "/out")] out: PathBuf,
         #[arg(long)] gate_result: Option<PathBuf>,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)] fail_on_gate: bool,
+        /// 이 디렉터리의 `*-analysis-report.html`(report 출력)을 품질 요약 이슈에 첨부합니다. 전에 붙인 보고서는 바꿉니다.
+        #[arg(long)] attach_dir: Option<PathBuf>,
     },
     /// 설정 저장소 전체(전역, 룰셋, 프로젝트)를 검증합니다. 오류가 있으면 종료 코드 2.
     ValidateConfig { #[arg(long)] config_dir: PathBuf },
@@ -69,7 +71,21 @@ fn do_scan(src: &Path, config: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-fn do_publish(r: &ScanResult, repo: &str, gate_result: Option<&Path>, fail_on_gate: bool) -> Result<i32> {
+/// 첨부할 HTML 보고서(이름순). 디렉터리가 없으면 빈 목록이다 - 보고서 실패가 게시를 막지 않는다.
+fn report_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
+    let mut files: Vec<(String, Vec<u8>)> = entries.flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.ends_with(qualgate::render::REPORT_ATTACHMENT_SUFFIX) || !e.path().is_file() { return None; }
+            std::fs::read(e.path()).ok().map(|data| (name, data))
+        })
+        .collect();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
+fn do_publish(r: &ScanResult, repo: &str, gate_result: Option<&Path>, fail_on_gate: bool, attach_dir: Option<&Path>) -> Result<i32> {
     let base = std::env::var("GITEA_URL").context("GITEA_URL 환경 변수가 필요합니다")?;
     let auth = qualgate::httpcfg::resolve_auth(&base)?;
     let mut api = Client::new(&base, repo, auth, qualgate::httpcfg::agent()?);
@@ -82,6 +98,18 @@ fn do_publish(r: &ScanResult, repo: &str, gate_result: Option<&Path>, fail_on_ga
         std::fs::write(path, value).context("gate result write failed")?;
     }
     if let Some(rep) = outcome.report { println!("Issues: created {}, updated {}, closed {}, reopened {}, skipped {}", rep.created, rep.updated, rep.closed, rep.reopened, rep.skipped); }
+    if let (Some(dir), Some(number)) = (attach_dir, outcome.summary_issue) {
+        let files = report_files(dir);
+        if files.is_empty() {
+            println!("첨부할 보고서가 없습니다: {}", dir.display());
+        } else {
+            // 첨부 실패는 게이트 판정을 바꾸지 않는다 - 경고만 남긴다.
+            match qualgate::sync::attach_reports(&mut api, number, &files) {
+                Ok(n) => println!("요약 이슈 #{number}에 보고서 {n}개를 첨부했습니다"),
+                Err(e) => eprintln!("경고: 요약 이슈 #{number}에 보고서를 첨부하지 못했습니다: {e:#}"),
+            }
+        }
+    }
     if !outcome.gate.conditions.is_empty() && outcome.gate.conditions.iter().all(|c| c.status == qualgate::gatecalc::ConditionStatus::Skipped) { println!("Warning: all gate conditions were skipped because their metrics were not measured."); }
     Ok(if !outcome.gate.passed && fail_on_gate { 1 } else { 0 })
 }
@@ -185,7 +213,7 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Scan { src, config, out } => { do_scan(&src, &config, &out)?; Ok(0) }
         Cmd::Report { out, src, formats, report_dir, name } => { do_report(ReportArgs { out, src, formats, report_dir, name })?; Ok(0) }
-        Cmd::Publish { repo, out, gate_result, fail_on_gate } => { let r = load_result(&out)?; do_publish(&r, &repo, gate_result.as_deref(), fail_on_gate) }
+        Cmd::Publish { repo, out, gate_result, fail_on_gate, attach_dir } => { let r = load_result(&out)?; do_publish(&r, &repo, gate_result.as_deref(), fail_on_gate, attach_dir.as_deref()) }
         Cmd::ValidateConfig { config_dir } => validate_config(&config_dir),
         Cmd::InitConfig { out } => {
             qualgate::initcfg::init_config(&out)?;

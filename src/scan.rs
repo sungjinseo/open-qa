@@ -119,7 +119,7 @@ pub fn scan(src: &Path, config_dir: &Path, repo: &str, rules_root: &Path, opengr
         metrics,
         coverage_status: CoverageStatus { reports: loaded.reports, unresolved: loaded.unresolved, not_in_report },
         unanalyzed,
-        publish: PublishConfig { max_new_issues: p.publish.max_new_issues, labels: p.publish.labels.clone() },
+        publish: PublishConfig { max_new_issues: p.publish.max_new_issues, labels: p.publish.labels.clone(), issues: p.publish.issues },
         active_dirs: sel.dirs,
         active_rules: sel.rule_ids,
         gate_conditions: p.gate.clone(),

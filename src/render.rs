@@ -208,6 +208,34 @@ fn source_field(r: &ScanResult, key: &str) -> String {
     r.config_source.get(key).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map_or("알 수 없음".to_string(), esc)
 }
 
+/// 첨부하는 보고서 파일 이름의 끝(`report::file_name`). 요약 이슈의 옛 보고서를 이것으로 알아본다.
+pub const REPORT_ATTACHMENT_SUFFIX: &str = "-analysis-report.html";
+
+/// 요약 모드의 위반 개요 - 규칙별 건수(심각도 높은 것부터 20개). 위치와 코드는 첨부 보고서에 있다.
+fn findings_overview(r: &ScanResult) -> String {
+    if r.findings.is_empty() { return "**위반:** 없음\n\n".to_string(); }
+    let hotspots = r.findings.iter().filter(|f| f.kind == crate::catalog::Kind::Hotspot).count();
+    let files: std::collections::BTreeSet<&str> = r.findings.iter().map(|f| f.file.as_str()).collect();
+    let mut by_rule: BTreeMap<&str, (Severity, usize, std::collections::BTreeSet<&str>)> = BTreeMap::new();
+    for f in &r.findings {
+        let e = by_rule.entry(f.rule.as_str()).or_insert((f.severity, 0, Default::default()));
+        e.0 = e.0.max(f.severity);
+        e.1 += 1;
+        e.2.insert(f.file.as_str());
+    }
+    let mut rows: Vec<_> = by_rule.into_iter().collect();
+    rows.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(b.1.1.cmp(&a.1.1)).then(a.0.cmp(b.0)));
+    let mut b = format!("**위반:** {}건 (핫스팟 {hotspots}건) · 파일 {}개 · 규칙 {}개  \n위치와 코드는 이 이슈에 첨부한 HTML 보고서(`*{REPORT_ATTACHMENT_SUFFIX}`)에 있습니다.\n\n",
+        r.findings.len(), files.len(), rows.len());
+    b.push_str("| 규칙 | 심각도 | 건수 | 파일 |\n|---|---|---|---|\n");
+    for (rule, (sev, n, fs)) in rows.iter().take(20) {
+        b.push_str(&format!("| {} | {} | {n} | {} |\n", cell(rule), format!("{sev:?}").to_lowercase(), fs.len()));
+    }
+    if rows.len() > 20 { b.push_str(&format!("\n외 규칙 {}개\n", rows.len() - 20)); }
+    b.push('\n');
+    b
+}
+
 pub fn summary(r: &ScanResult, skipped: usize, gate: &GateResult) -> (String, String) {
     let mut b = format!("**게이트:** {}  \n{COMMIT_LINE} `{}`\n\n", if gate.passed { "통과" } else { "실패" }, r.commit);
     b.push_str(&format!("**설정:** 저장소 {} (ref {}), 커밋 {}  \n**룰셋:** {}\n\n",
@@ -234,6 +262,7 @@ pub fn summary(r: &ScanResult, skipped: usize, gate: &GateResult) -> (String, St
         if v.len() > 20 { b.push_str(&format!(" 외 {}개", v.len() - 20)); }
         b.push_str("\n\n");
     };
+    if r.publish.issues == IssueMode::Summary { b.push_str(&findings_overview(r)); }
     list("분석 실패 파일", &r.unanalyzed, &mut b);
     list("커버리지 리포트 미포함", &r.coverage_status.not_in_report, &mut b);
     list("리포트 경로 매칭 실패", &r.coverage_status.unresolved, &mut b);
@@ -268,7 +297,7 @@ mod tests {
             metrics: Metrics { coverage: Some(70.5), ..Default::default() },
             coverage_status: CoverageStatus::default(),
             unanalyzed: vec![],
-            publish: PublishConfig { max_new_issues: 20, labels: vec!["qualgate".into()] },
+            publish: PublishConfig { max_new_issues: 20, labels: vec!["qualgate".into()], issues: IssueMode::Detail },
             active_dirs: vec![], active_rules: vec![], gate_conditions: vec![],
             config_source: serde_json::Value::Null, new_hotspots: vec![], new_code_measured: false, coverage_required_missing: false,
             languages: Default::default(),

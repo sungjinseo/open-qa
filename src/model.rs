@@ -119,8 +119,20 @@ pub struct LangStats {
     pub duplicated_lines: Option<f64>,
 }
 
+/// 이슈를 어떻게 남길지. `summary`(기본)는 품질 요약 이슈 하나만 두고 위반 목록은 첨부 보고서로 보낸다.
+/// `detail`은 규칙·파일마다 이슈를 만든다(핫스팟을 이슈의 `qualgate:safe` 라벨로 검토하는 방식).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IssueMode { #[default] Summary, Detail }
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PublishConfig { pub max_new_issues: usize, pub labels: Vec<String> }
+pub struct PublishConfig {
+    pub max_new_issues: usize,
+    pub labels: Vec<String>,
+    /// 이 필드 도입 전 결과에는 없다(기본 summary).
+    #[serde(default)]
+    pub issues: IssueMode,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanResult {

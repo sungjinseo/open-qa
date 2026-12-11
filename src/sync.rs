@@ -1,6 +1,6 @@
 use crate::gitea::{Issue, IssueApi};
 use crate::gatecalc::{self, GateResult};
-use crate::model::ScanResult;
+use crate::model::{IssueMode, ScanResult};
 use crate::render::{self, parse_issue_state, IssueState, RENDER_VERSION, SUMMARY_KEY};
 use crate::track::track;
 use anyhow::Result;
@@ -12,10 +12,17 @@ pub const BASE_LABEL: &str = "qualgate";
 pub const SAFE_LABEL: &str = "qualgate:safe";
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct PublishOutcome { pub gate: GateResult, pub report: Option<SyncReport> }
+pub struct PublishOutcome {
+    pub gate: GateResult, pub report: Option<SyncReport>,
+    /// 관리하는 품질 요약 이슈 번호(보고서를 붙일 곳). 동기화하지 않았거나 요약 이슈가 무시 표시면 없다.
+    pub summary_issue: Option<u64>,
+}
 
 #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
 pub struct SyncReport { pub created: usize, pub updated: usize, pub closed: usize, pub reopened: usize, pub skipped: usize }
+
+/// 요약 모드로 바뀌어 위반별 이슈를 닫을 때 남기는 말.
+pub const SUMMARY_MODE_CLOSE: &str = "이슈를 요약 모드(`publish.issues = \"summary\"`)로 남기도록 바뀌어 위반별 이슈를 닫습니다. 위반 목록은 품질 요약 이슈에 첨부한 HTML 보고서에 있습니다.";
 
 struct Existing { issue: Issue, state: IssueState }
 
@@ -47,7 +54,7 @@ fn close(api: &mut dyn IssueApi, e: &Existing, why: &str, rep: &mut SyncReport) 
     Ok(())
 }
 
-fn sync_with_gate(api: &mut dyn IssueApi, r: &ScanResult, base_url: &str, repo: &str, gate: &GateResult, issues: Vec<Issue>) -> Result<SyncReport> {
+fn sync_with_gate(api: &mut dyn IssueApi, r: &ScanResult, base_url: &str, repo: &str, gate: &GateResult, issues: Vec<Issue>) -> Result<(SyncReport, Option<u64>)> {
     let mut labels = vec![BASE_LABEL.to_string()];
     for l in &r.publish.labels {
         if !labels.contains(l) { labels.push(l.clone()); }
@@ -65,7 +72,9 @@ fn sync_with_gate(api: &mut dyn IssueApi, r: &ScanResult, base_url: &str, repo: 
     for v in existing.values_mut() { v.sort_by_key(|e| e.state.part); }
 
     let mut rep = SyncReport::default();
-    let mut desired = render::desired(r, base_url, repo);
+    let detail = r.publish.issues == IssueMode::Detail;
+    // 요약 모드는 위반별 이슈를 만들지 않는다 - 요약 이슈 하나와 첨부 보고서뿐이다.
+    let mut desired = if detail { render::desired(r, base_url, repo) } else { vec![] };
     desired.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.key.cmp(&b.key)));
     let mut created_groups = 0usize;
 
@@ -98,6 +107,12 @@ fn sync_with_gate(api: &mut dyn IssueApi, r: &ScanResult, base_url: &str, repo: 
 
     let summary_existing = existing.remove(SUMMARY_KEY);
     for group in existing.values() {
+        if !detail {
+            // 검토 라벨(safe)이 붙은 핫스팟 이슈는 게이트의 검토율에 쓰이므로 남긴다.
+            if group.iter().any(is_ignored) || group.iter().any(|e| e.issue.labels.iter().any(|l| l == SAFE_LABEL)) { continue; }
+            for e in group.iter().filter(|e| e.issue.open) { close(api, e, SUMMARY_MODE_CLOSE, &mut rep)?; }
+            continue;
+        }
         let blocked = group.iter().flat_map(|e| e.state.items.iter()).any(|i| r.unanalyzed.contains(&i.file));
         if blocked || group.iter().any(is_ignored) { continue; }
         let excluded = group.iter().flat_map(|e| e.state.items.iter()).all(|i| !r.active_rules.contains(&i.rule));
@@ -112,19 +127,20 @@ fn sync_with_gate(api: &mut dyn IssueApi, r: &ScanResult, base_url: &str, repo: 
     }
 
     let summary_ignored = summary_existing.as_ref().is_some_and(|v| v.iter().any(is_ignored));
+    let mut summary_issue = None;
     if !summary_ignored {
         let (title, body) = render::summary(r, rep.skipped, gate);
         match summary_existing.as_ref().and_then(|v| v.first()) {
-            Some(e) if e.issue.title == title && render::same_except_commit(&e.issue.body, &body) && e.issue.open => {}
-            Some(e) => { api.edit_issue(e.issue.number, &title, &body, true)?; rep.updated += 1; }
-            None => { api.create_issue(&title, &body, labels)?; rep.created += 1; }
+            Some(e) if e.issue.title == title && render::same_except_commit(&e.issue.body, &body) && e.issue.open => { summary_issue = Some(e.issue.number); }
+            Some(e) => { api.edit_issue(e.issue.number, &title, &body, true)?; rep.updated += 1; summary_issue = Some(e.issue.number); }
+            None => { summary_issue = Some(api.create_issue(&title, &body, labels)?); rep.created += 1; }
         }
         // 요약 이슈는 하나만 관리한다. 더 있으면 닫는다.
         for e in summary_existing.iter().flatten().skip(1).filter(|e| e.issue.open) {
             close(api, e, "요약 이슈가 중복되어 이 이슈를 닫습니다.", &mut rep)?;
         }
     }
-    Ok(rep)
+    Ok((rep, summary_issue))
 }
 
 /// Publishes issue state and evaluates configured quality gates. A safe label marks
@@ -132,7 +148,7 @@ fn sync_with_gate(api: &mut dyn IssueApi, r: &ScanResult, base_url: &str, repo: 
 pub fn publish(api: &mut dyn IssueApi, r: &ScanResult, base_url: &str, repo: &str, sync_issues: bool) -> Result<PublishOutcome> {
     if !sync_issues {
         let gate = gatecalc::evaluate(&r.gate_conditions, &r.metrics, None, r.coverage_required_missing);
-        return Ok(PublishOutcome { gate, report: None });
+        return Ok(PublishOutcome { gate, report: None, summary_issue: None });
     }
 
     api.ensure_label(BASE_LABEL)?;
@@ -149,8 +165,20 @@ pub fn publish(api: &mut dyn IssueApi, r: &ScanResult, base_url: &str, repo: &st
     }
     let pct = r.metrics.new_hotspots.map(|n| gatecalc::hotspots_reviewed_pct(n, (reviewed.len() as u64).min(n)));
     let gate = gatecalc::evaluate(&r.gate_conditions, &r.metrics, pct, r.coverage_required_missing);
-    let report = sync_with_gate(api, r, base_url, repo, &gate, issues)?;
-    Ok(PublishOutcome { gate, report: Some(report) })
+    let (report, summary_issue) = sync_with_gate(api, r, base_url, repo, &gate, issues)?;
+    Ok(PublishOutcome { gate, report: Some(report), summary_issue })
+}
+
+/// 보고서 파일(이름, 내용)을 요약 이슈에 붙이고, 전에 붙인 보고서(`*-analysis-report.html`)는 뗀다.
+/// 새것을 다 올린 뒤에 옛것을 지운다 - 올리기가 실패해도 이슈에 보고서가 하나도 없는 때가 없게. 올린 수를 돌려준다.
+pub fn attach_reports(api: &mut dyn IssueApi, number: u64, files: &[(String, Vec<u8>)]) -> Result<usize> {
+    if files.is_empty() { return Ok(0); }
+    let old: Vec<_> = api.list_attachments(number)?.into_iter()
+        .filter(|a| a.name.ends_with(render::REPORT_ATTACHMENT_SUFFIX) || files.iter().any(|(n, _)| n == &a.name))
+        .collect();
+    for (name, data) in files { api.upload_attachment(number, name, data)?; }
+    for a in old { api.delete_attachment(number, a.id)?; }
+    Ok(files.len())
 }
 
 pub fn sync(api: &mut dyn IssueApi, r: &ScanResult, base_url: &str, repo: &str) -> Result<SyncReport> {
@@ -165,7 +193,8 @@ mod tests {
     use crate::render::parse_state;
 
     #[derive(Default)]
-    struct Fake { issues: Vec<Issue>, comments: Vec<(u64, String)>, calls: usize, labels: Vec<String>, listed: Vec<String>, next: u64, fail_edit: bool, fail_comment: bool }
+    struct Fake { issues: Vec<Issue>, comments: Vec<(u64, String)>, calls: usize, labels: Vec<String>, listed: Vec<String>, next: u64, fail_edit: bool, fail_comment: bool,
+        attachments: Vec<(u64, crate::gitea::Attachment)>, next_attachment: u64, fail_upload: bool }
 
     impl IssueApi for Fake {
         fn default_branch(&mut self) -> Result<String> { Ok("main".into()) }
@@ -185,6 +214,16 @@ mod tests {
             Ok(())
         }
         fn comment(&mut self, n: u64, b: &str) -> Result<()> { if self.fail_comment { anyhow::bail!("comment 실패"); } self.calls += 1; self.comments.push((n, b.into())); Ok(()) }
+        fn list_attachments(&mut self, n: u64) -> Result<Vec<crate::gitea::Attachment>> {
+            Ok(self.attachments.iter().filter(|(i, _)| *i == n).map(|(_, a)| a.clone()).collect())
+        }
+        fn delete_attachment(&mut self, n: u64, id: u64) -> Result<()> { self.attachments.retain(|(i, a)| !(*i == n && a.id == id)); Ok(()) }
+        fn upload_attachment(&mut self, n: u64, name: &str, _data: &[u8]) -> Result<()> {
+            if self.fail_upload { anyhow::bail!("upload 실패"); }
+            self.next_attachment += 1;
+            self.attachments.push((n, crate::gitea::Attachment { id: self.next_attachment, name: name.into() }));
+            Ok(())
+        }
     }
 
     fn f(rule: &str, file: &str, line: u32, sev: Severity) -> Finding {
@@ -195,7 +234,7 @@ mod tests {
         ScanResult {
             schema: SCHEMA, commit: "abc".into(), branch: Some("main".into()), findings, clones: vec![],
             metrics: Metrics::default(), coverage_status: CoverageStatus::default(), unanalyzed: vec![],
-            publish: PublishConfig { max_new_issues: 20, labels: vec!["qualgate".into()] },
+            publish: PublishConfig { max_new_issues: 20, labels: vec!["qualgate".into()], issues: IssueMode::Detail },
             active_dirs: vec![], active_rules: vec!["r".into()], gate_conditions: vec![],
             config_source: serde_json::Value::Null, new_hotspots: vec![], new_code_measured: false, coverage_required_missing: false,
             languages: Default::default(),
@@ -209,6 +248,64 @@ mod tests {
     }
 
     const K: &str = "rule:r:a.java";
+
+    fn summary_mode(findings: Vec<Finding>) -> ScanResult {
+        let mut r = result(findings);
+        r.publish.issues = IssueMode::Summary;
+        r
+    }
+
+    #[test]
+    fn summary_mode_keeps_only_the_summary_issue_with_rule_counts() {
+        let mut a = Fake::default();
+        let r = summary_mode(vec![f("r", "a.java", 1, Severity::High), f("r", "b.java", 2, Severity::High), f("q", "a.java", 3, Severity::Low)]);
+        let out = publish(&mut a, &r, "http://g", "o/r", true).unwrap();
+        assert_eq!(out.report.unwrap().created, 1);
+        assert_eq!(a.issues.len(), 1);
+        let summary = by_key(&a, SUMMARY_KEY);
+        assert_eq!(out.summary_issue, Some(summary.number));
+        assert!(summary.body.contains("**위반:** 3건 (핫스팟 0건) · 파일 2개 · 규칙 2개"), "{}", summary.body);
+        assert!(summary.body.contains("| r | high | 2 | 2 |"), "{}", summary.body);
+        assert!(summary.body.contains("첨부한 HTML 보고서"));
+        // 같은 결과로 다시 돌면 아무것도 바꾸지 않는다.
+        let calls = a.calls;
+        assert_eq!(publish(&mut a, &r, "http://g", "o/r", true).unwrap().summary_issue, Some(summary.number));
+        assert_eq!(a.calls, calls);
+    }
+
+    #[test]
+    fn switching_to_summary_mode_closes_detail_issues_but_keeps_reviewed_hotspots() {
+        let mut a = Fake::default();
+        run(&mut a, &result(vec![f("r", "a.java", 1, Severity::High), f("r", "b.java", 1, Severity::High)]));
+        let safe = by_key(&a, "rule:r:b.java").number;
+        a.issues.iter_mut().find(|i| i.number == safe).unwrap().labels.push(SAFE_LABEL.into());
+        let rep = run(&mut a, &summary_mode(vec![f("r", "a.java", 1, Severity::High), f("r", "b.java", 1, Severity::High)]));
+        assert_eq!(rep.closed, 1);
+        assert!(!by_key(&a, K).open);
+        assert!(by_key(&a, "rule:r:b.java").open);
+        assert!(a.comments.iter().any(|(n, c)| *n == by_key(&a, K).number && c == SUMMARY_MODE_CLOSE));
+    }
+
+    #[test]
+    fn reports_replace_the_previous_ones_on_the_summary_issue() {
+        let mut a = Fake::default();
+        a.attachments.push((7, crate::gitea::Attachment { id: 100, name: "run1-java-analysis-report.html".into() }));
+        a.attachments.push((7, crate::gitea::Attachment { id: 101, name: "screenshot.png".into() }));
+        a.next_attachment = 200;
+        let files = vec![("run2-java-analysis-report.html".to_string(), b"<html>".to_vec())];
+        assert_eq!(attach_reports(&mut a, 7, &files).unwrap(), 1);
+        let names: Vec<_> = a.attachments.iter().map(|(_, x)| x.name.as_str()).collect();
+        assert_eq!(names, ["screenshot.png", "run2-java-analysis-report.html"]);
+        assert_eq!(attach_reports(&mut a, 7, &[]).unwrap(), 0);
+    }
+
+    #[test]
+    fn failed_upload_keeps_the_previous_report() {
+        let mut a = Fake { fail_upload: true, ..Fake::default() };
+        a.attachments.push((7, crate::gitea::Attachment { id: 1, name: "old-java-analysis-report.html".into() }));
+        assert!(attach_reports(&mut a, 7, &[("new-java-analysis-report.html".to_string(), vec![])]).is_err());
+        assert_eq!(a.attachments.len(), 1);
+    }
 
     #[test]
     fn creates_issue_and_summary() {

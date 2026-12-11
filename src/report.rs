@@ -902,7 +902,7 @@ mod tests {
             metrics: Metrics { coverage: Some(40.0), new_issues: Some(1), ..Default::default() },
             coverage_status: CoverageStatus::default(),
             unanalyzed: vec!["src/Broken.java".into()],
-            publish: PublishConfig { max_new_issues: 20, labels: vec![] },
+            publish: PublishConfig { max_new_issues: 20, labels: vec![], issues: IssueMode::Summary },
             active_dirs: vec!["java".into()], active_rules: vec!["java.sql-concat".into()],
             gate_conditions: vec![GateCondition { metric: Metric::NewIssues, op: Op::Gt, value: 0.0 }],
             config_source: serde_json::json!({"repo": "jenny/spring-petclinic", "ruleset": "std"}),

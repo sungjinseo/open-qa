@@ -156,6 +156,7 @@ block_lines = 10
 min_tokens = 100
 
 [publish]
+issues = "summary"
 max_new_issues = 20
 labels = []
 ```
@@ -167,7 +168,8 @@ labels = []
 - `new_code_days`는 1~3650이어야 한다.
 - `[duplication]`의 `block_lines`와 `min_tokens`는 각각 1 이상이어야 한다(기본값 10, 100).
 - `[publish]`의 `labels`에 `qualgate:ignored`를 넣을 수 없다(대소문자 구분 없이 거부). 이 라벨은 qualgate가 "무시" 표시용으로 쓴다.
-- `[publish]`의 `max_new_issues`는 1~100으로 조정한다. 범위를 벗어나면 오류가 아니라 stderr에 `경고: publish.max_new_issues ...`를 출력하고 가장 가까운 값(1 또는 100)을 쓴다. 기본값은 20이다.
+- `[publish]`의 `issues`는 이슈를 남기는 방식이다. `summary`(기본)는 품질 요약 이슈 하나만 두고, 본문에 규칙별 건수(심각도 높은 것부터 20개)를 적는다. 위치와 코드는 `publish --attach-dir`로 첨부한 HTML 보고서(`*-analysis-report.html`)에 있고, 다음 실행이 옛 보고서를 새것으로 바꾼다. `detail`은 규칙·파일마다 이슈를 만든다(핫스팟을 이슈의 `qualgate:safe` 라벨로 검토하는 방식). `detail`에서 `summary`로 바꾸면 위반별 이슈를 닫되, `qualgate:safe`·`qualgate:ignored`가 붙은 이슈는 남긴다. 요약 모드에서는 새 핫스팟을 검토할 이슈가 없으므로 `new_hotspots_reviewed` 조건을 쓰는 프로젝트는 `detail`을 쓴다.
+- `[publish]`의 `max_new_issues`는 1~100으로 조정한다(`detail`에서만 쓴다). 범위를 벗어나면 오류가 아니라 stderr에 `경고: publish.max_new_issues ...`를 출력하고 가장 가까운 값(1 또는 100)을 쓴다. 기본값은 20이다.
 - `[coverage]`의 키는 `jacoco`, `cobertura`, `lcov`, `go`(경로 패턴 목록)와 `required`다. 기본값은 `jacoco = ["**/build/reports/jacoco/**/*.xml", "**/target/site/jacoco/jacoco.xml"]`, `cobertura = ["coverage.xml"]`, `lcov = ["coverage/lcov.info"]`, `go = ["coverage.out"]`, `required = false`.
 - `[scan]`의 기본값은 `exclude = ["**/node_modules/**", "**/build/**", "**/dist/**", "**/vendor/**"]`, `test_paths = ["**/src/test/**", "**/*_test.go", "**/test_*.py", "**/*.spec.*", "**/*.test.*"]`다.
 - 위 표에 없는 키(예: 옛 `.qualgate.toml`의 `[rules]`, `[new_code]`, `[gate]` 표)는 모르는 키로 오류다.

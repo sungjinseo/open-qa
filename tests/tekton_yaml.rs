@@ -75,3 +75,18 @@ fn qualgate_task_matches_the_pipeline_contract() {
         }
     }
 }
+
+#[test]
+fn publish_attaches_only_this_runs_html_reports() {
+    let task = task();
+    let steps = task["spec"]["steps"].as_sequence().unwrap();
+    let publish = &steps[4];
+    let env: BTreeSet<String> = publish["env"].as_sequence().map(|v| strings(v)).unwrap_or_default();
+    for required in ["REPORT_DIR", "REPORT_NAME", "TASKRUN_NAME"] {
+        assert!(env.contains(required), "publish must receive {required}");
+    }
+    let script = publish["script"].as_str().expect("publish must be a script step");
+    for needle in ["${REPORT_NAME:-${TASKRUN_NAME}}\"-*-analysis-report.html", "--attach-dir /work/attach", "grep -q -- --attach-dir", "exec qualgate publish \"$@\""] {
+        assert!(script.contains(needle), "publish script must contain {needle:?}");
+    }
+}

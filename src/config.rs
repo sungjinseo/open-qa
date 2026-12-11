@@ -44,8 +44,8 @@ impl Default for CoverageCfg {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct PublishCfg { pub max_new_issues: usize, pub labels: Vec<String> }
-impl Default for PublishCfg { fn default() -> Self { Self { max_new_issues: 20, labels: vec![] } } }
+pub struct PublishCfg { pub max_new_issues: usize, pub labels: Vec<String>, pub issues: crate::model::IssueMode }
+impl Default for PublishCfg { fn default() -> Self { Self { max_new_issues: 20, labels: vec![], issues: crate::model::IssueMode::Summary } } }
 
 /// 중복도 설정 검증. 설정 저장소의 프로젝트 파일 검증이 쓴다.
 pub fn validate_dup(d: &DupCfg) -> Result<()> {
@@ -84,6 +84,7 @@ mod tests {
         assert_eq!(DupCfg::default().block_lines, 10);
         assert_eq!(PublishCfg::default().max_new_issues, 20);
         assert!(PublishCfg::default().labels.is_empty());
+        assert_eq!(PublishCfg::default().issues, crate::model::IssueMode::Summary);
     }
 
     #[test]
@@ -94,7 +95,7 @@ mod tests {
     }
 
     fn publish(max: usize, labels: &[&str]) -> Result<usize> {
-        let mut p = PublishCfg { max_new_issues: max, labels: labels.iter().map(|s| s.to_string()).collect() };
+        let mut p = PublishCfg { max_new_issues: max, labels: labels.iter().map(|s| s.to_string()).collect(), ..PublishCfg::default() };
         validate_publish(&mut p).map(|_| p.max_new_issues)
     }
 

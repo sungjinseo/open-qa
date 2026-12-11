@@ -17,7 +17,14 @@ pub trait IssueApi {
     fn create_issue(&mut self, title: &str, body: &str, labels: &[String]) -> Result<u64>;
     fn edit_issue(&mut self, number: u64, title: &str, body: &str, open: bool) -> Result<()>;
     fn comment(&mut self, number: u64, body: &str) -> Result<()>;
+    /// 이슈에 붙은 첨부 파일(id, 이름).
+    fn list_attachments(&mut self, number: u64) -> Result<Vec<Attachment>>;
+    fn delete_attachment(&mut self, number: u64, id: u64) -> Result<()>;
+    fn upload_attachment(&mut self, number: u64, name: &str, data: &[u8]) -> Result<()>;
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Attachment { pub id: u64, pub name: String }
 
 /// `auth_header`는 비밀 값이므로 Debug를 구현하지 않는다.
 pub struct Client { agent: ureq::Agent, base: String, repo: String, auth_header: String }
@@ -52,6 +59,18 @@ fn resolve_labels(all: &[LabelDto], names: &[String]) -> Result<Vec<u64>> {
     names.iter().map(|n| {
         all.iter().find(|l| &l.name == n).map(|l| l.id).with_context(|| format!("라벨 '{n}'을(를) 찾을 수 없습니다"))
     }).collect()
+}
+
+/// 파일 하나짜리 multipart/form-data 본문과 그 Content-Type.
+pub(crate) fn multipart_body(field: &str, file_name: &str, data: &[u8]) -> (String, Vec<u8>) {
+    let boundary = "qualgate-boundary-7f3c9a1e5d2b";
+    // 파일 이름의 따옴표 · 줄바꿈은 헤더를 깨뜨리므로 밑줄로 바꾼다.
+    let safe: String = file_name.chars().map(|c| if c == '"' || c == '\r' || c == '\n' { '_' } else { c }).collect();
+    let content_type = if safe.ends_with(".html") { "text/html; charset=utf-8" } else { "application/octet-stream" };
+    let mut body = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{safe}\"\r\nContent-Type: {content_type}\r\n\r\n").into_bytes();
+    body.extend_from_slice(data);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
 }
 
 /// 쿼리 값에서 예약 문자를 퍼센트 인코딩한다.
@@ -154,6 +173,7 @@ impl Client {
                 ("GET", _) => self.agent.get(url).header("Authorization", auth).call(),
                 ("POST", Some(b)) => self.agent.post(url).header("Authorization", auth).send_json(b),
                 ("PATCH", Some(b)) => self.agent.patch(url).header("Authorization", auth).send_json(b),
+                ("DELETE", _) => self.agent.delete(url).header("Authorization", auth).call(),
                 _ => bail!("지원하지 않는 호출 {method}"),
             };
             let mut resp = match resp {
@@ -179,6 +199,18 @@ impl Client {
             }
         }
         bail!("Gitea 호출 재시도 실패: {method} {url}: {last}")
+    }
+
+    /// multipart/form-data 로 파일 하나를 올린다(`attachment` 칸). 중복 첨부를 피하려 재시도하지 않는다.
+    fn post_file(&self, url: &str, name: &str, data: &[u8]) -> Result<()> {
+        let (content_type, body) = multipart_body("attachment", name, data);
+        let mut resp = self.agent.post(url).header("Authorization", self.auth_header.as_str())
+            .header("Content-Type", content_type.as_str()).send(&body[..])
+            .map_err(|e| anyhow::anyhow!("Gitea 호출 실패: POST {url}: {e}"))?;
+        let code = resp.status().as_u16();
+        if (200..300).contains(&code) { return Ok(()); }
+        let text = resp.body_mut().read_to_string().unwrap_or_default();
+        bail!("Gitea 오류 {code}: POST {url}: {}", text.chars().take(300).collect::<String>())
     }
 
     fn all_labels(&mut self) -> Result<Vec<LabelDto>> {
@@ -236,11 +268,27 @@ impl IssueApi for Client {
         self.call("POST", &self.url(&format!("/issues/{number}/comments")), Some(&json!({"body": body})))?;
         Ok(())
     }
+
+    fn list_attachments(&mut self, number: u64) -> Result<Vec<Attachment>> {
+        let v = self.call("GET", &self.url(&format!("/issues/{number}/assets")), None)?;
+        if v.is_null() { return Ok(vec![]); }
+        serde_json::from_value(v).context("첨부 목록 응답 해석 실패")
+    }
+
+    fn delete_attachment(&mut self, number: u64, id: u64) -> Result<()> {
+        self.call_opt("DELETE", &self.url(&format!("/issues/{number}/assets/{id}")), None, true)?;
+        Ok(())
+    }
+
+    fn upload_attachment(&mut self, number: u64, name: &str, data: &[u8]) -> Result<()> {
+        let url = self.url(&format!("/issues/{number}/assets?name={}", encode_query(name)));
+        self.post_file(&url, name, data)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{auth_header, contents_url, encode_query, latest_commit_url, parse_file, parse_latest_commit, resolve_labels, retry_delay, should_retry, LabelDto, Outcome};
+    use super::{auth_header, contents_url, encode_query, latest_commit_url, multipart_body, parse_file, parse_latest_commit, resolve_labels, retry_delay, should_retry, LabelDto, Outcome};
     use std::time::Duration;
 
     #[test]
@@ -310,6 +358,17 @@ mod tests {
     fn latest_commit_is_first_sha() {
         assert_eq!(parse_latest_commit(&serde_json::json!([{"sha": "c2"}, {"sha": "c1"}])).unwrap(), "c2");
         assert!(parse_latest_commit(&serde_json::json!([])).is_err());
+    }
+
+    #[test]
+    fn multipart_body_wraps_one_html_file() {
+        let (ct, body) = multipart_body("attachment", "a\"b.html", b"<p>x</p>");
+        let text = String::from_utf8(body).unwrap();
+        let boundary = ct.strip_prefix("multipart/form-data; boundary=").unwrap();
+        assert!(text.starts_with(&format!("--{boundary}\r\n")));
+        assert!(text.contains("name=\"attachment\"; filename=\"a_b.html\""));
+        assert!(text.contains("Content-Type: text/html; charset=utf-8\r\n\r\n<p>x</p>\r\n"));
+        assert!(text.ends_with(&format!("--{boundary}--\r\n")));
     }
 
     #[test]
