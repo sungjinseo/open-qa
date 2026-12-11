@@ -1,0 +1,249 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: qualgate
+  namespace: tekton-catalog
+spec:
+  description: Fetch centralized qualgate config, scan source, publish issues and report the quality gate.
+  params:
+    - name: IMAGE
+      type: string
+      default: '{{image_registry}}/nnd/tekton-cicd/qualgate:0.1.0'
+    - name: CONTEXT_DIR
+      type: string
+    - name: GIT_HOST_URL
+      type: string
+      default: '{{gitea_domain}}'
+    - name: REPO_ORG
+      type: string
+    - name: REPO_NAME
+      type: string
+    - name: REVISION
+      type: string
+    - name: COMMIT
+      type: string
+    - name: CONFIG_REPO
+      type: string
+    - name: CONFIG_REF
+      type: string
+      default: main
+    - name: CRT_FILENAME
+      type: string
+      default: ca-certificates.crt
+    - name: SSL_VERIFY
+      type: string
+      default: "true"
+    - name: FAIL_ON_GATE
+      type: string
+      default: "true"
+    - name: RULES_REPO
+      type: string
+      description: Gitea repository (owner/repo) whose rules/<language>/*.yaml are scanned. Empty uses the rules bundled in the image.
+      default: platform/qualgate-rules
+    - name: RULES_REF
+      type: string
+      description: Branch or tag of RULES_REPO.
+      default: main
+    - name: REPORT_FORMATS
+      type: string
+      description: Analysis report formats, comma separated subset of html, md, xlsx ("[html, md, xlsx]" is also accepted). One file per language. Empty disables reports.
+      default: html,md,xlsx
+    - name: REPORT_NAME
+      type: string
+      description: Report file name prefix, <REPORT_NAME>-<language>-analysis-report.<format>. Empty uses the TaskRun name; pass $(context.pipelineRun.name) from the pipeline.
+      default: ""
+    - name: REPORT_DIR
+      type: string
+      description: Report directory relative to the source workspace.
+      default: qualgate-report
+  workspaces:
+    - name: source
+    - name: basic-auth
+    - name: ssl-ca-directory
+      optional: true
+  results:
+    - name: gate
+      description: Quality gate result, passed or failed.
+  volumes:
+    - name: work
+      emptyDir: {}
+  steps:
+    - name: fetch-config
+      image: $(params.IMAGE)
+      env:
+        - name: GITEA_URL
+          value: $(params.GIT_HOST_URL)
+        - name: QUALGATE_CA_FILE
+          value: ""
+        - name: QUALGATE_GIT_CREDENTIALS
+          value: $(workspaces.basic-auth.path)/.git-credentials
+        - name: QUALGATE_SSL_VERIFY
+          value: $(params.SSL_VERIFY)
+        - name: REPO_ORG
+          value: $(params.REPO_ORG)
+        - name: REPO_NAME
+          value: $(params.REPO_NAME)
+        - name: REVISION
+          value: $(params.REVISION)
+        - name: COMMIT
+          value: $(params.COMMIT)
+        - name: CONFIG_REPO
+          value: $(params.CONFIG_REPO)
+        - name: CONFIG_REF
+          value: $(params.CONFIG_REF)
+        - name: CRT_FILENAME
+          value: $(params.CRT_FILENAME)
+        - name: SOURCE_DIR
+          value: $(workspaces.source.path)/$(params.CONTEXT_DIR)
+      script: |
+        #!/bin/sh
+        set -eu
+        if [ "$(workspaces.ssl-ca-directory.bound)" = "true" ]; then
+          export QUALGATE_CA_FILE="$(workspaces.ssl-ca-directory.path)/${CRT_FILENAME}"
+        fi
+        # The catalog git-clone task publishes an abbreviated sha; expand it from the checkout.
+        case "${#COMMIT}" in
+          40|64) ;;
+          *) COMMIT="$(git -c safe.directory='*' -C "${SOURCE_DIR}" rev-parse --verify "${COMMIT}^{commit}")" ;;
+        esac
+        exec qualgate fetch-config \
+          --repo "${REPO_ORG}/${REPO_NAME}" \
+          --branch "${REVISION}" \
+          --commit "${COMMIT}" \
+          --config-repo "${CONFIG_REPO}" \
+          --ref "${CONFIG_REF}" \
+          --out /work/config
+      volumeMounts:
+        - name: work
+          mountPath: /work
+    - name: fetch-rules
+      image: $(params.IMAGE)
+      env:
+        - name: GIT_HOST_URL
+          value: $(params.GIT_HOST_URL)
+        - name: RULES_REPO
+          value: $(params.RULES_REPO)
+        - name: RULES_REF
+          value: $(params.RULES_REF)
+        - name: SSL_VERIFY
+          value: $(params.SSL_VERIFY)
+        - name: CRT_FILENAME
+          value: $(params.CRT_FILENAME)
+      script: |
+        #!/bin/sh
+        set -eu
+        # Publishes the rule catalog for scan at /work/rules (QUALGATE_RULES).
+        if [ -z "${RULES_REPO}" ]; then
+          ln -s /rules /work/rules
+          echo "rules: bundled /rules"
+          exit 0
+        fi
+        # Ignore the workspace .gitconfig; TLS and credentials are set explicitly below.
+        export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 HOME=/tmp
+        set -- -c http.sslVerify="${SSL_VERIFY}"
+        if [ "$(workspaces.ssl-ca-directory.bound)" = "true" ]; then
+          set -- "$@" -c http.sslCAInfo="$(workspaces.ssl-ca-directory.path)/${CRT_FILENAME}"
+        fi
+        # Read-only lookup in the basic-auth .git-credentials; never stores or prints it.
+        CRED="$(workspaces.basic-auth.path)/.git-credentials"
+        set -- "$@" -c credential.helper= \
+          -c credential.helper="!f() { test \"\$1\" = get && git credential-store --file=${CRED} get; }; f"
+        git "$@" clone -q --depth 1 --branch "${RULES_REF}" \
+          "${GIT_HOST_URL%/}/${RULES_REPO}.git" /work/rules-src
+        [ -d /work/rules-src/rules ] || { echo "${RULES_REPO}@${RULES_REF} has no rules/ directory" >&2; exit 1; }
+        ln -s /work/rules-src/rules /work/rules
+        count=0
+        for d in java kotlin python react vue go ts; do
+          for f in /work/rules/"$d"/*.yaml; do if [ -e "$f" ]; then count=$((count + 1)); fi; done
+        done
+        echo "rules: ${RULES_REPO}@${RULES_REF} commit $(git -C /work/rules-src rev-parse HEAD), ${count} rule files"
+      volumeMounts:
+        - name: work
+          mountPath: /work
+    - name: scan
+      image: $(params.IMAGE)
+      args:
+        - scan
+        - --src
+        - $(workspaces.source.path)/$(params.CONTEXT_DIR)
+        - --config
+        - /work/config
+        - --out
+        - /work/out
+      env:
+        - name: QUALGATE_BRANCH
+          value: $(params.REVISION)
+        - name: QUALGATE_RULES
+          value: /work/rules
+      volumeMounts:
+        - name: work
+          mountPath: /work
+    - name: report
+      image: $(params.IMAGE)
+      env:
+        - name: QUALGATE_RULES
+          value: /work/rules
+        - name: REPORT_FORMATS
+          value: $(params.REPORT_FORMATS)
+        - name: REPORT_NAME
+          value: $(params.REPORT_NAME)
+        - name: TASKRUN_NAME
+          value: $(context.taskRun.name)
+        - name: REPORT_DIR
+          value: $(workspaces.source.path)/$(params.REPORT_DIR)
+        - name: SOURCE_DIR
+          value: $(workspaces.source.path)/$(params.CONTEXT_DIR)
+      script: |
+        #!/bin/sh
+        set -u
+        # Per-language analysis reports. Runs before publish so a failed gate still leaves reports;
+        # a report failure is logged and never blocks publish.
+        qualgate report           --out /work/out           --src "${SOURCE_DIR}"           --format "${REPORT_FORMATS}"           --report-dir "${REPORT_DIR}"           --name "${REPORT_NAME:-${TASKRUN_NAME}}"           || echo "report: failed; continuing to publish" >&2
+      volumeMounts:
+        - name: work
+          mountPath: /work
+    - name: publish
+      image: $(params.IMAGE)
+      env:
+        - name: GITEA_URL
+          value: $(params.GIT_HOST_URL)
+        - name: QUALGATE_CA_FILE
+          value: ""
+        - name: QUALGATE_GIT_CREDENTIALS
+          value: $(workspaces.basic-auth.path)/.git-credentials
+        - name: QUALGATE_SSL_VERIFY
+          value: $(params.SSL_VERIFY)
+        - name: REPO_ORG
+          value: $(params.REPO_ORG)
+        - name: REPO_NAME
+          value: $(params.REPO_NAME)
+        - name: FAIL_ON_GATE
+          value: $(params.FAIL_ON_GATE)
+        - name: CRT_FILENAME
+          value: $(params.CRT_FILENAME)
+        - name: REPORT_DIR
+          value: $(workspaces.source.path)/$(params.REPORT_DIR)
+        - name: REPORT_NAME
+          value: $(params.REPORT_NAME)
+        - name: TASKRUN_NAME
+          value: $(context.taskRun.name)
+      script: |
+        #!/bin/sh
+        set -eu
+        if [ "$(workspaces.ssl-ca-directory.bound)" = "true" ]; then
+          export QUALGATE_CA_FILE="$(workspaces.ssl-ca-directory.path)/${CRT_FILENAME}"
+        fi
+        set -- --repo "${REPO_ORG}/${REPO_NAME}" --out /work/out --gate-result "$(results.gate.path)" --fail-on-gate "${FAIL_ON_GATE}"
+        # Attach this run's HTML reports to the summary issue (a reused workspace may hold older runs' reports).
+        # Images older than --attach-dir skip it.
+        if qualgate publish --help 2>/dev/null | grep -q -- --attach-dir; then
+          mkdir -p /work/attach
+          for f in "${REPORT_DIR}/${REPORT_NAME:-${TASKRUN_NAME}}"-*-analysis-report.html; do
+            if [ -f "$f" ]; then cp "$f" /work/attach/; fi
+          done
+          set -- "$@" --attach-dir /work/attach
+        fi
+        exec qualgate publish "$@"
+      volumeMounts:
+        - name: work
+          mountPath: /work

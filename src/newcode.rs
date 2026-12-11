@@ -1,11 +1,33 @@
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
 pub type ChangedLines = BTreeMap<String, BTreeSet<u32>>;
 
-fn git(src: &Path, args: &[&str]) -> Result<String> {
+/// `fetch-config`가 얕은 클론을 위해 미리 계산한 신규 코드 범위(`newcode.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewCodeFile { pub base: String, pub head: String, pub files: BTreeMap<String, Vec<u32>> }
+
+impl NewCodeFile {
+    pub fn changed_lines(&self) -> ChangedLines {
+        self.files.iter().map(|(f, l)| (f.clone(), l.iter().copied().collect())).collect()
+    }
+}
+
+/// `newcode.json`을 읽는다. 파일이 없으면 `Ok(None)`.
+pub fn read_newcode_json(path: &Path) -> Result<Option<NewCodeFile>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("{} 읽기 실패", path.display())),
+    };
+    serde_json::from_str(&text).map(Some).with_context(|| format!("{} 형식 오류", path.display()))
+}
+
+pub(crate) fn git(src: &Path, args: &[&str]) -> Result<String> {
     let o = Command::new("git").env_remove("GITEA_TOKEN").args(["-c", "safe.directory=*", "-C"]).arg(src).args(args).output().context("git 실행 실패")?;
     if !o.status.success() { bail!("git {args:?}: {}", String::from_utf8_lossy(&o.stderr)); }
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
@@ -29,7 +51,7 @@ fn parse_hunk(line: &str) -> Option<(u32, u32, u32)> {
 /// 변경된 줄과, 따옴표로 감싼 파일 경로(줄 번호를 파일에 연결할 수 없음)를 만났는지.
 /// 헤더(`+++ `)는 hunk 밖에서만 인정한다. 줄 수로 hunk 본문을 건너뛰므로 내용이 `++ b/x`인 추가 줄
 /// (`+++ b/x`로 보임)이 파일 헤더로 오인되지 않는다.
-fn parse_diff_ex(diff: &str) -> (ChangedLines, bool) {
+pub fn parse_diff_ex(diff: &str) -> (ChangedLines, bool) {
     let mut out = ChangedLines::new();
     let mut quoted = false;
     let mut file: Option<String> = None;
@@ -63,7 +85,8 @@ pub fn parse_diff(diff: &str) -> ChangedLines { parse_diff_ex(diff).0 }
 pub fn changed(src: &Path, days: u32) -> Result<Option<ChangedLines>> {
     if git(src, &["rev-parse", "--is-shallow-repository"])?.trim() == "true" { return Ok(None); }
     let before = format!("--before={days} days ago");
-    let base = git(src, &["rev-list", "-1", &before, "HEAD"])?;
+    // 병합된 곁가지 커밋이 기준으로 뽑히지 않도록 첫 부모만 따라간다.
+    let base = git(src, &["rev-list", "-1", "--first-parent", &before, "HEAD"])?;
     let base = base.trim();
     if base.is_empty() { return Ok(None); }
     let diff = git(src, &["-c", "core.quotepath=false", "diff", "-U0", "--no-color", "--no-ext-diff", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", base, "HEAD"])?;
@@ -135,6 +158,28 @@ mod tests {
         commit(d.path(), "a.txt", "1\n2\n3\n", "2099-01-01T00:00:00");
         let c = changed(d.path(), 30).unwrap().unwrap();
         assert_eq!(c["a.txt"].iter().copied().collect::<Vec<_>>(), vec![3]);
+    }
+
+    #[test]
+    fn merge_in_range_uses_first_parent_base() {
+        let d = tempfile::tempdir().unwrap();
+        let run = |args: &[&str], date: &str| {
+            let st = Command::new("git").current_dir(d.path()).args(args)
+                .env("GIT_AUTHOR_DATE", date).env("GIT_COMMITTER_DATE", date).status().unwrap();
+            assert!(st.success(), "{args:?}");
+        };
+        run(&["init", "-qb", "main"], "2000-01-01T00:00:00");
+        commit(d.path(), "main.txt", "1\n", "2000-01-01T00:00:00");
+        run(&["checkout", "-qb", "side"], "2000-01-01T00:00:00");
+        // 곁가지 커밋이 첫 부모 쪽 커밋(2010)보다 최근(2020)이다.
+        commit(d.path(), "side.txt", "s\n", "2020-01-01T00:00:00");
+        run(&["checkout", "-q", "main"], "2010-01-01T00:00:00");
+        commit(d.path(), "main.txt", "1\n2\n", "2010-01-01T00:00:00");
+        run(&["merge", "-q", "--no-ff", "-m", "merge", "side"], "2099-01-01T00:00:00");
+        // 기준은 첫 부모 쪽 2010 커밋: 병합으로 들어온 side.txt만 신규 코드다.
+        let c = changed(d.path(), 30).unwrap().unwrap();
+        assert_eq!(c.keys().collect::<Vec<_>>(), vec!["side.txt"]);
+        assert_eq!(c["side.txt"].iter().copied().collect::<Vec<_>>(), vec![1]);
     }
 
     #[test]
@@ -217,6 +262,19 @@ mod tests {
         let c = changed(d.path(), 30).unwrap().unwrap();
         assert_eq!(c["b.py"].iter().copied().collect::<Vec<_>>(), vec![21]);
         assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn newcode_json_reads_lines_and_missing_is_none() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("newcode.json");
+        assert_eq!(read_newcode_json(&p).unwrap(), None);
+        std::fs::write(&p, r#"{"base":"b","head":"h","files":{"a.py":[3,1]}}"#).unwrap();
+        let n = read_newcode_json(&p).unwrap().unwrap();
+        assert_eq!((n.base.as_str(), n.head.as_str()), ("b", "h"));
+        assert_eq!(n.changed_lines()["a.py"].iter().copied().collect::<Vec<_>>(), vec![1, 3]);
+        std::fs::write(&p, "{").unwrap();
+        assert!(read_newcode_json(&p).is_err());
     }
 
     #[test]

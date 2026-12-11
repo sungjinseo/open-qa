@@ -1,9 +1,11 @@
+use crate::catalog::Kind;
+use crate::settings::GateCondition;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// `result.json` 형식 버전. `publish`는 다른 버전을 거부한다.
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -71,6 +73,7 @@ pub struct Finding {
     pub message: String,
     pub severity: Severity,
     pub category: String,
+    pub kind: Kind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -86,11 +89,15 @@ pub type CoverageMap = BTreeMap<String, BTreeMap<u32, LineCov>>;
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Metrics {
-    pub coverage: Option<f64>,
+    /// 신규 코드 줄의 이슈 종류 위반 수. 신규 코드를 측정하지 못하면 `None`.
+    pub new_issues: Option<u64>,
+    pub issues: u64,
+    /// 신규 코드 줄의 핫스팟 수. 신규 코드를 측정하지 못하면 `None`.
+    pub new_hotspots: Option<u64>,
     pub new_coverage: Option<f64>,
-    pub duplication: Option<f64>,
-    pub new_duplication: Option<f64>,
-    pub new_blocking: Option<u64>,
+    pub coverage: Option<f64>,
+    pub new_duplicated_lines: Option<f64>,
+    pub duplicated_lines: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -100,23 +107,32 @@ pub struct CoverageStatus {
     pub not_in_report: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ConditionStatus { Passed, Failed, Skipped }
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Condition {
-    pub name: String,
-    pub actual: Option<f64>,
-    pub limit: f64,
-    pub status: ConditionStatus,
+/// 언어별(보고서 언어 키, `select::report_lang`) 분량과 지표.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct LangStats {
+    /// 테스트가 아닌 코드 파일 수.
+    pub files: u64,
+    pub test_files: u64,
+    /// 테스트가 아닌 코드 파일의 줄 수(중복 탐지가 읽은 파일).
+    pub lines: u64,
+    pub coverage: Option<f64>,
+    pub duplicated_lines: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct GateResult { pub passed: bool, pub conditions: Vec<Condition> }
+/// 이슈를 어떻게 남길지. `summary`(기본)는 품질 요약 이슈 하나만 두고 위반 목록은 첨부 보고서로 보낸다.
+/// `detail`은 규칙·파일마다 이슈를 만든다(핫스팟을 이슈의 `qualgate:safe` 라벨로 검토하는 방식).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IssueMode { #[default] Summary, Detail }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PublishConfig { pub max_new_issues: usize, pub labels: Vec<String> }
+pub struct PublishConfig {
+    pub max_new_issues: usize,
+    pub labels: Vec<String>,
+    /// 이 필드 도입 전 결과에는 없다(기본 summary).
+    #[serde(default)]
+    pub issues: IssueMode,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanResult {
@@ -127,9 +143,23 @@ pub struct ScanResult {
     pub clones: Vec<CloneGroup>,
     pub metrics: Metrics,
     pub coverage_status: CoverageStatus,
-    pub gate: GateResult,
     pub unanalyzed: Vec<String>,
     pub publish: PublishConfig,
+    /// 실행한 규칙 디렉터리와 규칙 ID. 여기에 없는 규칙의 이슈는 룰셋에서 제외된 것이다.
+    pub active_dirs: Vec<String>,
+    pub active_rules: Vec<String>,
+    /// 설정 저장소의 게이트 조건. `scan`은 판정하지 않는다.
+    pub gate_conditions: Vec<GateCondition>,
+    /// 설정 디렉터리의 `source.json` 내용.
+    pub config_source: serde_json::Value,
+    /// 신규 코드 줄의 핫스팟. 신규 코드를 측정하지 못하면 비어 있다.
+    pub new_hotspots: Vec<Finding>,
+    pub new_code_measured: bool,
+    /// 프로젝트가 `coverage.required`인데 커버리지를 측정하지 못했다. `publish`가 게이트 판정에 넘긴다.
+    pub coverage_required_missing: bool,
+    /// 보고서 언어 키별 분량과 지표. 이 필드 도입 전 결과에는 없다.
+    #[serde(default)]
+    pub languages: BTreeMap<String, LangStats>,
 }
 
 #[cfg(test)]
