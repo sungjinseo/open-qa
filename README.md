@@ -10,9 +10,9 @@
    ```bash
    mkdir qualgate-config
    docker run --rm -v "$PWD/qualgate-config:/config" \
-     {{image_registry}}/nnd/tekton-cicd/qualgate:0.1.0 init-config --out /config
+     {{image_registry}}/{{site.image_project}}/cicd/task/qualgate:0.1.0 init-config --out /config
    docker run --rm -v "$PWD/qualgate-config:/config:ro" \
-     {{image_registry}}/nnd/tekton-cicd/qualgate:0.1.0 validate-config --config-dir /config
+     {{image_registry}}/{{site.image_project}}/cicd/task/qualgate:0.1.0 validate-config --config-dir /config
    ```
 
 3. `qualgate-config`를 Gitea에 push하고 공통 파이프라인에 [pipeline-patch.md](deploy/tekton/pipeline-patch.md)의 `code-analysis` 교체와 파라미터 변경을 적용합니다.

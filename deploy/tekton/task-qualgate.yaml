@@ -8,7 +8,7 @@ spec:
   params:
     - name: IMAGE
       type: string
-      default: '{{image_registry}}/nnd/tekton-cicd/qualgate:0.1.0'
+      default: '{{image_registry}}/{{site.image_project}}/cicd/task/qualgate:0.1.0'
     - name: CONTEXT_DIR
       type: string
     - name: GIT_HOST_URL
