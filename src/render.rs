@@ -51,8 +51,27 @@ pub fn parse_state(body: &str) -> Option<IssueState> { parse_marker(body, true) 
 /// (상태 주석을 인용했을 수도 있다)이므로 관리하지 않는다. 봇 제목이면 사람이 주석 아래에 글을 덧붙여도
 /// 추적을 잃지 않게 마지막 마커를 받아들인다.
 pub fn parse_issue_state(title: &str, body: &str) -> Option<IssueState> {
-    if !title.starts_with(TITLE_PREFIX) { return None; }
+    if !is_bot_title(title) { return None; }
     parse_marker(body, false)
+}
+
+/// 봇 제목: `[qualgate] …`(위반별 이슈, 옛 요약) 또는 `yy-mm-dd [qualgate] …`(요약 이슈).
+pub fn is_bot_title(title: &str) -> bool {
+    if title.starts_with(TITLE_PREFIX) { return true; }
+    let b = title.as_bytes();
+    b.len() > 8
+        && b[..8].iter().enumerate().all(|(i, c)| if i == 2 || i == 5 { *c == b'-' } else { c.is_ascii_digit() })
+        && title[8..].starts_with(&format!(" {TITLE_PREFIX}"))
+}
+
+/// 요약 이슈 제목의 커밋 칸 `[abc1234]`(커밋 앞 7자리). 같은 커밋의 요약을 이것으로 알아본다.
+pub fn commit_tag(commit: &str) -> String { format!("[{}]", commit.get(..7).unwrap_or(commit)) }
+
+/// 요약 이슈 제목의 날짜 `yy-mm-dd`. `offset_hours`는 UTC 와의 차(한국 9).
+pub fn summary_date(t: std::time::SystemTime, offset_hours: i64) -> String {
+    let shift = std::time::Duration::from_secs(offset_hours.unsigned_abs() * 3600);
+    let local = if offset_hours >= 0 { t + shift } else { t.checked_sub(shift).unwrap_or(t) };
+    crate::fetch::rfc3339(local)[2..10].to_string()
 }
 
 /// 커밋 줄을 빼고 같은지 본다. 커밋만 바뀐 요약은 갱신할 이유가 없다.
@@ -236,7 +255,8 @@ fn findings_overview(r: &ScanResult) -> String {
     b
 }
 
-pub fn summary(r: &ScanResult, skipped: usize, gate: &GateResult) -> (String, String) {
+/// 요약 이슈. 제목은 `yy-mm-dd [qualgate] [커밋7자리] 품질 요약`이다 - 빌드(커밋)마다 새 요약 이슈가 생긴다.
+pub fn summary(r: &ScanResult, skipped: usize, gate: &GateResult, date: &str) -> (String, String) {
     let mut b = format!("**게이트:** {}  \n{COMMIT_LINE} `{}`\n\n", if gate.passed { "통과" } else { "실패" }, r.commit);
     b.push_str(&format!("**설정:** 저장소 {} (ref {}), 커밋 {}  \n**룰셋:** {}\n\n",
         source_field(r, "config_repo"), source_field(r, "ref"), source_field(r, "config_commit"), source_field(r, "ruleset")));
@@ -270,7 +290,7 @@ pub fn summary(r: &ScanResult, skipped: usize, gate: &GateResult) -> (String, St
     let st = IssueState { key: SUMMARY_KEY.to_string(), part: 0, items: vec![], v: RENDER_VERSION };
     b.push_str(&state_comment(&st));
     b.push('\n');
-    ("[qualgate] 품질 요약".to_string(), b)
+    (format!("{date} {TITLE_PREFIX} {} 품질 요약", commit_tag(&r.commit)), b)
 }
 
 #[cfg(test)]
@@ -341,13 +361,13 @@ mod tests {
             Condition { metric: Metric::NewCoverage, op: Op::Lt, value: 80.0, actual: None, status: ConditionStatus::Skipped },
             Condition { metric: Metric::NewHotspotsReviewed, op: Op::Lt, value: 100.0, actual: Some(50.0), status: ConditionStatus::Failed },
         ]};
-        let (_, b) = summary(&r, 0, &gate);
+        let (_, b) = summary(&r, 0, &gate, "26-12-11");
         assert!(b.contains("**게이트:** 실패"), "{b}");
         assert!(b.contains("| new_issues | 3건 | 0건 초과 | 실패 |"), "{b}");
         assert!(b.contains("| new_coverage | 측정 안 됨 | 80.0% 미만 | 건너뜀 |"), "{b}");
         assert!(b.contains("| new_hotspots_reviewed | 50.0% | 100.0% 미만 | 실패 |"), "{b}");
         assert!(b.contains("jenny/qualgate-config") && b.contains("c0ffee") && b.contains("**룰셋:** std"), "{b}");
-        let (_, empty) = summary(&result(), 0, &pass());
+        let (_, empty) = summary(&result(), 0, &pass(), "26-12-11");
         assert!(empty.contains("**게이트:** 통과") && empty.contains("게이트 조건이 없어"), "{empty}");
         assert!(empty.contains("**룰셋:** 알 수 없음"), "{empty}");
     }
@@ -403,9 +423,30 @@ mod tests {
     }
 
     #[test]
+    fn summary_title_is_date_task_commit_and_title() {
+        let mut r = result();
+        r.commit = "a1b2c3d4e5f6".into();
+        assert_eq!(summary(&r, 0, &pass(), "26-12-11").0, "26-12-11 [qualgate] [a1b2c3d] 품질 요약");
+        // 2026-12-10T20:00:00Z 는 한국 시간으로 12-11 이다.
+        let t = crate::fetch::parse_rfc3339("2026-12-10T20:00:00Z").unwrap();
+        assert_eq!(summary_date(t, 9), "26-12-11");
+        assert_eq!(summary_date(t, 0), "26-12-10");
+        assert_eq!(summary_date(t, -5), "26-12-10");
+    }
+
+    #[test]
+    fn dated_summary_titles_are_bot_titles_and_others_are_not() {
+        assert!(is_bot_title("26-12-11 [qualgate] [a1b2c3d] 품질 요약"));
+        assert!(is_bot_title("[qualgate] 품질 요약"));
+        assert!(!is_bot_title("26-12-11 회의록 [qualgate]"));
+        assert!(!is_bot_title("2026-12-11 [qualgate] x"));
+        assert!(!is_bot_title("가나-다라-마 [qualgate] x"));
+    }
+
+    #[test]
     fn summary_marks_unmeasured_and_skipped() {
-        let (t, b) = summary(&result(), 3, &pass());
-        assert_eq!(t, "[qualgate] 품질 요약");
+        let (t, b) = summary(&result(), 3, &pass(), "26-12-11");
+        assert_eq!(t, "26-12-11 [qualgate] [abc] 품질 요약");
         assert!(b.contains("70.5"));
         assert!(b.contains("측정 안 됨"));
         assert!(b.contains("3개"));
@@ -473,7 +514,7 @@ mod tests {
         r.unanalyzed = vec!["`@u`.py".into()];
         let body = &desired(&r, "http://g", "o/r")[0].parts[0].body;
         let shown = &body[..body.rfind(MARK).unwrap()];
-        let (_, sum) = summary(&r, 0, &pass());
+        let (_, sum) = summary(&r, 0, &pass(), "26-12-11");
         let sum_shown = sum[..sum.rfind(MARK).unwrap()].replace("`abc`", "");
         for text in [shown, sum_shown.as_str()] {
             assert!(!text.contains('`'), "{text}");
@@ -498,13 +539,13 @@ mod tests {
     #[test]
     fn commit_only_summary_difference_is_ignored() {
         let r = result();
-        let (_, a) = summary(&r, 0, &pass());
+        let (_, a) = summary(&r, 0, &pass(), "26-12-11");
         let mut other = result();
         other.commit = "def".into();
-        let (_, b) = summary(&other, 0, &pass());
+        let (_, b) = summary(&other, 0, &pass(), "26-12-11");
         assert_ne!(a, b);
         assert!(same_except_commit(&a, &b));
         other.metrics.coverage = Some(10.0);
-        assert!(!same_except_commit(&a, &summary(&other, 0, &pass()).1));
+        assert!(!same_except_commit(&a, &summary(&other, 0, &pass(), "26-12-11").1));
     }
 }

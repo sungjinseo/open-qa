@@ -43,6 +43,11 @@ fn apply_part(api: &mut dyn IssueApi, e: &Existing, title: &str, body: &str, rep
     Ok(())
 }
 
+/// 요약 이슈 제목 날짜의 시간대(UTC 와의 차, 시간). `QUALGATE_TZ_OFFSET_HOURS`, 없으면 한국 9.
+fn tz_offset_hours() -> i64 {
+    std::env::var("QUALGATE_TZ_OFFSET_HOURS").ok().and_then(|v| v.trim().parse().ok()).filter(|h: &i64| (-14..=14).contains(h)).unwrap_or(9)
+}
+
 fn is_ignored(e: &Existing) -> bool { e.issue.labels.iter().any(|l| l == IGNORED_LABEL) }
 
 fn close(api: &mut dyn IssueApi, e: &Existing, why: &str, rep: &mut SyncReport) -> Result<()> {
@@ -129,15 +134,19 @@ fn sync_with_gate(api: &mut dyn IssueApi, r: &ScanResult, base_url: &str, repo: 
     let summary_ignored = summary_existing.as_ref().is_some_and(|v| v.iter().any(is_ignored));
     let mut summary_issue = None;
     if !summary_ignored {
-        let (title, body) = render::summary(r, rep.skipped, gate);
-        match summary_existing.as_ref().and_then(|v| v.first()) {
-            Some(e) if e.issue.title == title && render::same_except_commit(&e.issue.body, &body) && e.issue.open => { summary_issue = Some(e.issue.number); }
-            Some(e) => { api.edit_issue(e.issue.number, &title, &body, true)?; rep.updated += 1; summary_issue = Some(e.issue.number); }
-            None => { summary_issue = Some(api.create_issue(&title, &body, labels)?); rep.created += 1; }
-        }
-        // 요약 이슈는 하나만 관리한다. 더 있으면 닫는다.
-        for e in summary_existing.iter().flatten().skip(1).filter(|e| e.issue.open) {
-            close(api, e, "요약 이슈가 중복되어 이 이슈를 닫습니다.", &mut rep)?;
+        let (title, body) = render::summary(r, rep.skipped, gate, &render::summary_date(std::time::SystemTime::now(), tz_offset_hours()));
+        // 빌드(커밋)마다 새 요약 이슈다. 같은 커밋을 다시 돌리면 그 커밋의 열린 요약을 고쳐 쓴다.
+        let tag = render::commit_tag(&r.commit);
+        let open: Vec<&Existing> = summary_existing.iter().flatten().filter(|e| e.issue.open).collect();
+        let number = match open.iter().find(|e| e.issue.title.contains(&tag)) {
+            Some(e) if e.issue.title == title && render::same_except_commit(&e.issue.body, &body) => e.issue.number,
+            Some(e) => { api.edit_issue(e.issue.number, &title, &body, true)?; rep.updated += 1; e.issue.number }
+            None => { rep.created += 1; api.create_issue(&title, &body, labels)? }
+        };
+        summary_issue = Some(number);
+        // 열린 요약은 지금 것 하나만 둔다 - 이전 빌드의 요약은 닫는다(이력으로 남는다).
+        for e in open.iter().filter(|e| e.issue.number != number) {
+            close(api, e, &format!("새 빌드(커밋 `{}`)의 요약 #{number}(으)로 넘어가 이 요약을 닫습니다.", tag.trim_matches(['[', ']'])), &mut rep)?;
         }
     }
     Ok((rep, summary_issue))
@@ -508,16 +517,19 @@ mod tests {
     }
 
     #[test]
-    fn new_commit_with_same_findings_makes_no_calls() {
+    fn new_commit_with_same_findings_leaves_finding_issues_and_only_renews_the_summary() {
+        // 위반별 이슈는 그대로 두고, 요약만 커밋마다 새로 만든다(이전 요약은 닫는다 - 만들기 1, 닫기 1 + 댓글 1).
         let mut a = Fake::default();
         let r = result(vec![f("r", "a.java", 1, Severity::High)]);
         run(&mut a, &r);
+        let finding = by_key(&a, K);
         a.calls = 0;
         let mut next = r.clone();
         next.commit = "def".into();
         let rep = run(&mut a, &next);
-        assert_eq!(a.calls, 0);
-        assert_eq!(rep, SyncReport::default());
+        assert_eq!(a.calls, 3);
+        assert_eq!(rep, SyncReport { created: 1, closed: 1, ..SyncReport::default() });
+        assert_eq!(by_key(&a, K), finding);
     }
 
     #[test]
@@ -656,6 +668,23 @@ mod tests {
         a.fail_edit = true;
         assert!(sync(&mut a, &r, "http://g", "o/r").is_err());
         assert!(a.comments.is_empty());
+    }
+
+    #[test]
+    fn each_commit_gets_its_own_summary_and_the_previous_one_is_closed() {
+        let mut a = Fake::default();
+        let first = publish(&mut a, &result(vec![]), "http://g", "o/r", true).unwrap().summary_issue.unwrap();
+        let title = a.issues.iter().find(|i| i.number == first).unwrap().title.clone();
+        assert!(title.ends_with(" [qualgate] [abc] 품질 요약") && render::is_bot_title(&title), "{title}");
+        // 같은 커밋을 다시 돌리면 그 요약을 쓴다.
+        assert_eq!(publish(&mut a, &result(vec![]), "http://g", "o/r", true).unwrap().summary_issue, Some(first));
+        let mut next = result(vec![]);
+        next.commit = "def4567890".into();
+        let second = publish(&mut a, &next, "http://g", "o/r", true).unwrap().summary_issue.unwrap();
+        assert_ne!(first, second);
+        assert!(a.issues.iter().find(|i| i.number == second).unwrap().title.contains("[def4567]"));
+        assert!(!a.issues.iter().find(|i| i.number == first).unwrap().open);
+        assert!(a.comments.iter().any(|(n, c)| *n == first && c.contains(&format!("#{second}"))));
     }
 
     #[test]
