@@ -10,9 +10,9 @@
    ```bash
    mkdir qualgate-config
    docker run --rm -v "$PWD/qualgate-config:/config" \
-     {{image_registry}}/{{site.image_project}}/cicd/task/qualgate:0.2.0 init-config --out /config
+     {{image_registry}}/{{site.image_project}}/cicd/task/qualgate:0.2.1 init-config --out /config
    docker run --rm -v "$PWD/qualgate-config:/config:ro" \
-     {{image_registry}}/{{site.image_project}}/cicd/task/qualgate:0.2.0 validate-config --config-dir /config
+     {{image_registry}}/{{site.image_project}}/cicd/task/qualgate:0.2.1 validate-config --config-dir /config
    ```
 
 3. `qualgate-config`를 Gitea에 push하고 공통 파이프라인에 [pipeline-patch.md](deploy/tekton/pipeline-patch.md)의 `code-analysis` 교체와 파라미터 변경을 적용합니다.
@@ -48,7 +48,7 @@ projects/<owner>/<repo>.toml  # 프로젝트 룰셋, 게이트, 커버리지 설
 | `fetch-config --repo <owner/repo> --branch <branch> --commit <sha> --config-repo <owner/repo> --ref <ref> --out <dir>` | Gitea에서 설정과 신규 코드 정보를 받음 |
 | `scan --src <dir> --config <dir> --out <dir>` | 네트워크 없이 코드를 분석하고 `result.json` 생성 |
 | `report --out <dir> [--src <dir>] [--format html,md,xlsx] [--report-dir <dir>] [--name <prefix>]` | `result.json`으로 언어별 분석 보고서 생성 |
-| `publish --repo <owner/repo> --out <dir> [--gate-result <file>] [--summary-result <file>] [--fail-on-gate true|false]` | 게이트 판정 및 기본 브랜치의 Gitea 이슈 동기화 |
+| `publish --repo <owner/repo> --out <dir> [--gate-result <file>] [--summary-result <file> [--summary-max-bytes <n>]] [--fail-on-gate true|false]` | 게이트 판정 및 기본 브랜치의 Gitea 이슈 동기화 |
 
 `publish`의 `--gate-result`는 줄바꿈 없는 `passed` 또는 `failed`를 씁니다. 게이트 실패 종료 코드는 기본적으로 1이며, `--fail-on-gate false`면 결과는 `failed`로 남기고 종료 코드 0을 반환합니다.
 

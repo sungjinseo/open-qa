@@ -1,12 +1,13 @@
 //! `publish --summary-result`: 판정 결과의 짧은 JSON(형식 v1, docs/config-format.md 10장).
-//! Tekton result로 남기므로(단계당 약 4KB) 크기를 묶는다.
+//! Tekton result로 남기므로 크기를 묶는다. kubelet은 파드의 종료 메시지 12KiB를 컨테이너 수로 나누므로
+//! 단계 6개와 init 2개면 컨테이너당 1536바이트이고, 넘쳐서 잘리면 같은 메시지의 `gate`까지 잃는다.
 use crate::gatecalc::{Condition, ConditionStatus, GateResult};
 use crate::model::{Metrics, NewCodeInfo, ScanResult};
 use crate::settings::{Metric, Op};
 use serde::{Serialize, Serializer};
 
-/// 이 크기(바이트)를 넘으면 `metrics`를 뺀다.
-pub const MAX_BYTES: usize = 3072;
+/// 크기 상한(바이트)의 기본값. 종료 메시지 안에서 따옴표가 escape되는 몫과 `gate`의 자리를 남긴다.
+pub const DEFAULT_MAX_BYTES: usize = 1000;
 
 #[derive(Serialize)]
 struct Summary<'a> {
@@ -77,8 +78,8 @@ fn values(m: &Metrics) -> Values {
     }
 }
 
-/// 한 줄 JSON.
-pub fn to_json(r: &ScanResult, repo: &str, gate: &GateResult, default_branch: bool) -> String {
+/// 한 줄 JSON. `max_bytes`를 넘으면 지표, 사유, 통과한 조건 순으로 빼고, 그래도 넘으면 `None`.
+pub fn to_json(r: &ScanResult, repo: &str, gate: &GateResult, default_branch: bool, max_bytes: usize) -> Option<String> {
     let mut s = Summary {
         v: 1, repo, branch: r.branch.as_deref(), commit: &r.commit, matched: r.matched.as_deref(), new_code: &r.new_code,
         gate: if gate.passed { "passed" } else { "failed" },
@@ -89,11 +90,15 @@ pub fn to_json(r: &ScanResult, repo: &str, gate: &GateResult, default_branch: bo
         metrics: Some(values(&r.metrics)),
         truncated: false,
     };
-    let text = serde_json::to_string(&s).expect("요약 직렬화");
-    if text.len() <= MAX_BYTES { return text; }
-    s.metrics = None;
+    let fit = |s: &Summary| Some(serde_json::to_string(s).expect("요약 직렬화")).filter(|t| t.len() <= max_bytes);
+    if let Some(text) = fit(&s) { return Some(text); }
     s.truncated = true;
-    serde_json::to_string(&s).expect("요약 직렬화")
+    s.metrics = None;
+    if let Some(text) = fit(&s) { return Some(text); }
+    for c in &mut s.conditions { c.reason = None; }
+    if let Some(text) = fit(&s) { return Some(text); }
+    s.conditions.retain(|c| c.status != ConditionStatus::Passed);
+    fit(&s)
 }
 
 #[cfg(test)]
@@ -120,7 +125,7 @@ mod tests {
     fn cond(metric: Metric, op: Op, value: f64) -> GateCondition { GateCondition { metric, op, value } }
 
     fn run(r: &ScanResult, conds: &[GateCondition], default_branch: bool) -> Value {
-        let s = to_json(r, "o/r", &evaluate(conds, &r.metrics, None, r.coverage_required_missing), default_branch);
+        let s = to_json(r, "o/r", &evaluate(conds, &r.metrics, None, r.coverage_required_missing), default_branch, 10_000).unwrap();
         assert!(!s.contains('\n'));
         serde_json::from_str(&s).unwrap()
     }
@@ -155,21 +160,44 @@ mod tests {
         assert_eq!((of(&v)[2].as_str(), v["conditions"][2]["status"].as_str()), ("coverage_required_missing", Some("failed")));
     }
 
+    /// 상한을 1바이트씩 줄이며 어떤 순서로 빠지는지 본다.
     #[test]
-    fn oversized_summary_drops_metrics_and_keeps_all_conditions() {
+    fn shrinks_metrics_then_reasons_then_passed_conditions_then_gives_up() {
+        let mut r = result();
+        r.metrics.coverage = None;
+        // 실패(new_issues), 통과(issues), 건너뜀(hotspots, coverage)
+        let conds = [cond(Metric::NewIssues, Op::Gt, 5.0), cond(Metric::Issues, Op::Gt, 100.0),
+                     cond(Metric::NewHotspotsReviewed, Op::Lt, 100.0), cond(Metric::Coverage, Op::Lt, 80.0)];
+        let gate = evaluate(&conds, &r.metrics, None, false);
+        let full = to_json(&r, "o/r", &gate, false, usize::MAX).unwrap();
+        assert_eq!(to_json(&r, "o/r", &gate, false, full.len()).as_deref(), Some(full.as_str()));
+        let mut stages = vec![];
+        for max in (0..full.len()).rev() {
+            let Some(text) = to_json(&r, "o/r", &gate, false, max) else { stages.push(None); break };
+            assert!(text.len() <= max, "{} > {max}", text.len());
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!((v["truncated"].as_bool(), v["gate"].as_str()), (Some(true), Some("failed")));
+            let c = v["conditions"].as_array().unwrap();
+            let stage = Some((v["metrics"].is_null(), c.iter().filter(|c| c.get("reason").is_some()).count(), c.len()));
+            if stages.last() != Some(&stage) { stages.push(stage); }
+        }
+        assert_eq!(stages, [Some((true, 2, 4)), Some((true, 0, 4)), Some((true, 0, 3)), None]);
+        assert!(to_json(&r, "o/r", &gate, false, 0).is_none());
+    }
+
+    /// 기본 상한이면 조건이 모두 있어도 escape된 요약이 컨테이너 몫(12KiB / 8)에 `gate`와 함께 들어간다.
+    #[test]
+    fn default_limit_fits_the_termination_message() {
         let mut r = result();
         r.metrics = Metrics { new_coverage: Some(12.345_67), coverage: Some(12.345_67), new_duplicated_lines: Some(12.345_67), ..r.metrics };
         let all = [Metric::NewIssues, Metric::NewHotspotsReviewed, Metric::NewCoverage, Metric::NewDuplicatedLines, Metric::Issues, Metric::Coverage, Metric::DuplicatedLines]
             .map(|m| cond(m, Op::Lt, 99.1234));
-        // 보통 크기에서는 조건이 모두 있어도 줄이지 않는다.
-        let v = run(&r, &all, false);
-        assert_eq!((v["truncated"].as_bool(), v["conditions"].as_array().unwrap().len()), (Some(false), 7));
-        // 이름이 아주 길어도 Tekton 한도(약 4KB) 안에 든다.
-        r.branch = Some("b".repeat(1800));
-        r.matched = Some("m".repeat(255));
-        r.new_code.target = Some("t".repeat(255));
-        let v = run(&r, &all, false);
-        assert_eq!((v["truncated"].as_bool(), v["metrics"].is_null(), v["conditions"].as_array().unwrap().len()), (Some(true), true, 7));
-        assert!(v.to_string().len() < 4000, "{}", v.to_string().len());
+        let s = to_json(&r, "some-organization/some-repository", &evaluate(&all, &r.metrics, None, false), false, DEFAULT_MAX_BYTES).expect("비우지 않는다");
+        let message = json!([
+            {"key": "StartedAt", "value": "2026-12-16T05:45:03.098Z", "type": 3},
+            {"key": "gate", "value": "failed", "type": 1},
+            {"key": "summary", "value": s, "type": 1},
+        ]).to_string();
+        assert!(message.len() <= 12 * 1024 / 8, "{}", message.len());
     }
 }

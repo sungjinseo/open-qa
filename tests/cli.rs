@@ -657,3 +657,19 @@ fn scan_applies_the_branch_rule_and_only_trusts_fetched_merge_base() {
     assert_eq!((r["metrics"]["new_issues"].as_u64(), r["metrics"]["new_hotspots"].as_u64()), (Some(0), Some(1)));
     assert_eq!(r["new_code"]["base"], "b0");
 }
+
+#[test]
+fn summary_over_the_limit_is_empty_and_keeps_the_gate() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_src, out) = scanned_out();
+    let (gate_path, summary_path) = (out.path().join("gate"), out.path().join("summary"));
+    let (url, h) = stub_gitea("release");
+    let o = bin().args(["publish", "--repo", "o/r", "--out"]).arg(out.path()).arg("--gate-result").arg(&gate_path)
+        .arg("--summary-result").arg(&summary_path).args(["--summary-max-bytes", "50", "--fail-on-gate", "false"])
+        .env("GITEA_TOKEN", "t").env("GITEA_URL", &url).output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("50바이트"));
+    assert_eq!(std::fs::read_to_string(gate_path).unwrap(), "failed");
+    assert_eq!(std::fs::read_to_string(summary_path).unwrap(), "");
+    h.join().unwrap();
+}

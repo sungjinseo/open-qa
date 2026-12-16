@@ -8,7 +8,7 @@ spec:
   params:
     - name: IMAGE
       type: string
-      default: '{{image_registry}}/{{site.image_project}}/cicd/task/qualgate:0.2.0'
+      default: '{{image_registry}}/{{site.image_project}}/cicd/task/qualgate:0.2.1'
     - name: CONTEXT_DIR
       type: string
     - name: GIT_HOST_URL
@@ -236,9 +236,10 @@ spec:
         # A failed gate still exits 0 here so the results are written by a successful step; gate-check applies FAIL_ON_GATE.
         set -- --repo "${REPO_ORG}/${REPO_NAME}" --out /work/out --gate-result "$(results.gate.path)" --fail-on-gate false
         printf '' > "$(results.summary.path)"
-        # Images older than --summary-result leave the summary empty.
-        if qualgate publish --help 2>/dev/null | grep -q -- --summary-result; then
-          set -- "$@" --summary-result "$(results.summary.path)"
+        # kubelet shares 12KiB of termination messages among all containers (about 1.5KB each here). A longer message
+        # is cut and the gate result is lost with it, so images that cannot limit the summary (before 0.2.1) leave it empty.
+        if qualgate publish --help 2>/dev/null | grep -q -- --summary-max-bytes; then
+          set -- "$@" --summary-result "$(results.summary.path)" --summary-max-bytes 1000
         fi
         # Attach this run's HTML reports to the summary issue (a reused workspace may hold older runs' reports).
         # Images older than --attach-dir skip it.

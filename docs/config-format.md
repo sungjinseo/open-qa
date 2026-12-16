@@ -265,7 +265,8 @@ value = 5
 - `matched`는 맞은 브랜치 규칙의 `pattern`이고 없으면 `null`이다. `days`면 `new_code.target`은 `null`이다. 기준 커밋을 구하지 못하면 `new_code.base`가 `null`이다.
 - `status`는 `passed`, `failed`, `skipped`다. 숫자는 소수 넷째 자리로 반올림하므로 통과 여부는 `status`로 판단한다.
 - `reason`은 필요한 조건에만 있다: `not_default_branch`, `new_code_unavailable`, `not_measured`(건너뜀), `coverage_required_missing`(실패).
-- 3072바이트를 넘으면 `metrics`를 `null`, `truncated`를 `true`로 한다. `conditions`는 줄이지 않는다.
+- `--summary-max-bytes`(기본 1000, 0.2.1부터)를 넘으면 들어갈 때까지 차례로 줄인다: `metrics`를 `null`로, `reason` 생략, `passed` 조건 생략. 하나라도 줄이면 `truncated`가 `true`다. 그래도 넘으면 빈 파일을 쓰고 경고한다.
+- 쿠버네티스는 파드의 종료 메시지 12KiB를 컨테이너 수로 나눈다(이 Task는 컨테이너당 약 1.5KB). 넘으면 메시지가 잘려 `gate` 결과까지 잃으므로 상한을 크게 올리지 않는다. 0.2.0은 상한이 3072바이트로 고정이라 Task가 요약을 비워 둔다.
 - 쓰지 못하면 경고만 내고 판정과 종료 코드는 바꾸지 않는다. 종료 코드 2로 끝나면 없을 수 있다.
 - 같은 `v`에서 필드가 늘 수 있으므로 모르는 필드와 `reason`은 무시한다. 뜻이 바뀌거나 필드가 없어지면 `v`를 올린다.
 

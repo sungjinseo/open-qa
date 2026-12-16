@@ -95,7 +95,7 @@ fn publish_attaches_only_this_runs_html_reports() {
 fn publish_writes_results_and_leaves_failing_to_gate_check() {
     let task = task();
     let script = task["spec"]["steps"][4]["script"].as_str().unwrap();
-    for needle in ["--fail-on-gate false", "printf '' > \"$(results.summary.path)\"", "grep -q -- --summary-result", "--summary-result \"$(results.summary.path)\""] {
+    for needle in ["--fail-on-gate false", "printf '' > \"$(results.summary.path)\"", "grep -q -- --summary-max-bytes", "--summary-result \"$(results.summary.path)\" --summary-max-bytes 1000"] {
         assert!(script.contains(needle), "publish script must contain {needle:?}");
     }
 }
