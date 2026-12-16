@@ -908,6 +908,7 @@ mod tests {
             config_source: serde_json::json!({"repo": "jenny/spring-petclinic", "ruleset": "std"}),
             new_hotspots: vec![], new_code_measured: true, coverage_required_missing: false,
             languages,
+            matched: None, new_code: Default::default(),
         }
     }
 

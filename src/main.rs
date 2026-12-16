@@ -45,6 +45,8 @@ enum Cmd {
         #[arg(long)] repo: String,
         #[arg(long, default_value = "/out")] out: PathBuf,
         #[arg(long)] gate_result: Option<PathBuf>,
+        /// 판정 요약(JSON 한 줄)을 쓸 파일. 쓰지 못해도 경고만 하고 판정과 종료 코드는 바꾸지 않습니다.
+        #[arg(long)] summary_result: Option<PathBuf>,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)] fail_on_gate: bool,
         /// 이 디렉터리의 `*-analysis-report.html`(report 출력)을 품질 요약 이슈에 첨부합니다. 전에 붙인 보고서는 바꿉니다.
         #[arg(long)] attach_dir: Option<PathBuf>,
@@ -85,7 +87,7 @@ fn report_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
     files
 }
 
-fn do_publish(r: &ScanResult, repo: &str, gate_result: Option<&Path>, fail_on_gate: bool, attach_dir: Option<&Path>) -> Result<i32> {
+fn do_publish(r: &ScanResult, repo: &str, gate_result: Option<&Path>, summary_result: Option<&Path>, fail_on_gate: bool, attach_dir: Option<&Path>) -> Result<i32> {
     let base = std::env::var("GITEA_URL").context("GITEA_URL 환경 변수가 필요합니다")?;
     let auth = qualgate::httpcfg::resolve_auth(&base)?;
     let mut api = Client::new(&base, repo, auth, qualgate::httpcfg::agent()?);
@@ -96,6 +98,11 @@ fn do_publish(r: &ScanResult, repo: &str, gate_result: Option<&Path>, fail_on_ga
     if let Some(path) = gate_result {
         let value = if outcome.gate.passed { "passed" } else { "failed" };
         std::fs::write(path, value).context("gate result write failed")?;
+    }
+    if let Some(path) = summary_result {
+        if let Err(e) = std::fs::write(path, qualgate::summary::to_json(r, repo, &outcome.gate, sync_issues)) {
+            eprintln!("경고: 판정 요약을 {}에 쓰지 못했습니다: {e}", path.display());
+        }
     }
     if let Some(rep) = outcome.report { println!("Issues: created {}, updated {}, closed {}, reopened {}, skipped {}", rep.created, rep.updated, rep.closed, rep.reopened, rep.skipped); }
     if let (Some(dir), Some(number)) = (attach_dir, outcome.summary_issue) {
@@ -213,7 +220,7 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Scan { src, config, out } => { do_scan(&src, &config, &out)?; Ok(0) }
         Cmd::Report { out, src, formats, report_dir, name } => { do_report(ReportArgs { out, src, formats, report_dir, name })?; Ok(0) }
-        Cmd::Publish { repo, out, gate_result, fail_on_gate, attach_dir } => { let r = load_result(&out)?; do_publish(&r, &repo, gate_result.as_deref(), fail_on_gate, attach_dir.as_deref()) }
+        Cmd::Publish { repo, out, gate_result, summary_result, fail_on_gate, attach_dir } => { let r = load_result(&out)?; do_publish(&r, &repo, gate_result.as_deref(), summary_result.as_deref(), fail_on_gate, attach_dir.as_deref()) }
         Cmd::ValidateConfig { config_dir } => validate_config(&config_dir),
         Cmd::InitConfig { out } => {
             qualgate::initcfg::init_config(&out)?;

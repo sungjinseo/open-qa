@@ -260,6 +260,7 @@ pub fn summary(r: &ScanResult, skipped: usize, gate: &GateResult, date: &str) ->
     let mut b = format!("**게이트:** {}  \n{COMMIT_LINE} `{}`\n\n", if gate.passed { "통과" } else { "실패" }, r.commit);
     b.push_str(&format!("**설정:** 저장소 {} (ref {}), 커밋 {}  \n**룰셋:** {}\n\n",
         source_field(r, "config_repo"), source_field(r, "ref"), source_field(r, "config_commit"), source_field(r, "ruleset")));
+    if let Some(p) = &r.matched { b.push_str(&format!("**브랜치 규칙:** {}\n\n", esc(p))); }
     if gate.conditions.is_empty() {
         b.push_str("게이트 조건이 없어 항상 통과합니다.\n\n");
     } else {
@@ -321,6 +322,7 @@ mod tests {
             active_dirs: vec![], active_rules: vec![], gate_conditions: vec![],
             config_source: serde_json::Value::Null, new_hotspots: vec![], new_code_measured: false, coverage_required_missing: false,
             languages: Default::default(),
+            matched: None, new_code: Default::default(),
         }
     }
 

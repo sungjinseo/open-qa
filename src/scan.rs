@@ -1,6 +1,7 @@
 use crate::catalog::{Catalog, Kind};
 use crate::model::*;
 use crate::newcode::ChangedLines;
+use crate::settings::NewCodeMode;
 use crate::{coverage, dup, fsutil, gate, newcode, rules, select, settings};
 use anyhow::{bail, Context, Result};
 use std::path::Path;
@@ -22,16 +23,19 @@ pub fn source_repo(source: &serde_json::Value) -> Result<String> {
     }
 }
 
-/// git 이력으로 신규 코드를 계산하고, 안 되면(얕은 클론 등) `newcode.json`을 쓴다.
+/// 신규 코드의 기준 커밋과 바뀐 줄. `days`면 git 이력으로 계산하고, 안 되면(얕은 클론 등) `newcode.json`을 쓴다.
+/// `merge-base`는 작업공간에 대상 브랜치가 없을 수 있으므로 `fetch-config`가 계산한 `newcode.json`만 쓴다.
 /// `newcode.json`은 그 `head`가 스캔하는 커밋과 같을 때만 쓴다.
-fn new_code(src: &Path, config_dir: &Path, days: u32, head: &str) -> Result<Option<ChangedLines>> {
-    match newcode::changed(src, days) {
-        Ok(Some(c)) => return Ok(Some(c)),
-        Ok(None) => {}
-        Err(e) => eprintln!("경고: git 이력으로 신규 코드를 계산하지 못했습니다: {e:#}"),
+fn new_code(src: &Path, config_dir: &Path, mode: NewCodeMode, days: u32, head: &str) -> Result<Option<(String, ChangedLines)>> {
+    if mode == NewCodeMode::Days {
+        match newcode::changed_since(src, days) {
+            Ok(Some(c)) => return Ok(Some(c)),
+            Ok(None) => {}
+            Err(e) => eprintln!("경고: git 이력으로 신규 코드를 계산하지 못했습니다: {e:#}"),
+        }
     }
     Ok(match newcode::read_newcode_json(&config_dir.join("newcode.json"))? {
-        Some(n) if n.head == head => Some(n.changed_lines()),
+        Some(n) if n.head == head => Some((n.base.clone(), n.changed_lines())),
         Some(n) => {
             eprintln!("경고: newcode.json의 커밋 {}이(가) 스캔한 커밋 {head}와 달라 신규 코드를 측정하지 않습니다", n.head);
             None
@@ -48,7 +52,7 @@ pub fn scan(src: &Path, config_dir: &Path, repo: &str, rules_root: &Path, opengr
     }
     let config_source = read_source(config_dir)?;
     let catalog = Catalog::load(rules_root)?;
-    let res = settings::resolve(config_dir, repo, &catalog).map_err(|errs| {
+    let res = settings::resolve(config_dir, repo, config_source.get("branch").and_then(|v| v.as_str()), &catalog).map_err(|errs| {
         anyhow::anyhow!("설정 오류 {}건:\n{}", errs.len(), errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n"))
     })?;
     let p = &res.project;
@@ -84,7 +88,16 @@ pub fn scan(src: &Path, config_dir: &Path, repo: &str, rules_root: &Path, opengr
     let loaded = coverage::load(src, &all, &code, &excluded, &tests, &p.coverage);
     for e in &loaded.error_details { eprintln!("경고: 커버리지 리포트를 읽지 못했습니다: {e}"); }
 
-    let changed = new_code(src, config_dir, p.new_code_days, &commit)?;
+    // `fetch-config`가 정한 기준을 따른다(대상 브랜치 자신이면 `days`로 바뀌어 있다). 없으면 설정 값을 쓴다.
+    let mut new_code_info = match config_source.get("new_code") {
+        Some(v) => serde_json::from_value(v.clone()).context("source.json의 new_code 형식 오류")?,
+        None => NewCodeInfo { mode: res.new_code, base: None, target: res.new_code_base.clone() },
+    };
+    let (base, changed) = new_code(src, config_dir, new_code_info.mode, p.new_code_days, &commit)?.unzip();
+    if base.is_none() && new_code_info.mode == NewCodeMode::MergeBase {
+        eprintln!("경고: 대상 브랜치와 갈라진 커밋을 알 수 없어 신규 코드를 측정하지 않습니다");
+    }
+    new_code_info.base = base;
     let has_cov = !loaded.reports.is_empty();
     let count = |kind: Kind, only: Option<&ChangedLines>| {
         outcome.findings.iter().filter(|f| f.kind == kind && only.is_none_or(|c| on_lines(f, c))).count() as u64
@@ -128,6 +141,8 @@ pub fn scan(src: &Path, config_dir: &Path, repo: &str, rules_root: &Path, opengr
         new_code_measured: changed.is_some(),
         coverage_required_missing,
         languages,
+        matched: res.matched,
+        new_code: new_code_info,
     })
 }
 

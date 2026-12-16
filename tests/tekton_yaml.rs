@@ -28,11 +28,11 @@ fn qualgate_task_matches_the_pipeline_contract() {
         .map(|w| w["name"].as_str().unwrap().to_string()).collect();
     assert_eq!(workspaces, ["source", "basic-auth", "ssl-ca-directory"].into_iter().map(str::to_string).collect());
     assert_eq!(task["spec"]["workspaces"].as_sequence().unwrap().iter().find(|w| w["name"] == "ssl-ca-directory").unwrap()["optional"].as_bool(), Some(true));
-    assert_eq!(task["spec"]["results"][0]["name"].as_str(), Some("gate"));
+    assert_eq!(strings(task["spec"]["results"].as_sequence().unwrap()), ["gate", "summary"].into_iter().map(str::to_string).collect());
 
     let steps = task["spec"]["steps"].as_sequence().unwrap();
     let names: Vec<_> = steps.iter().map(|s| s["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["fetch-config", "fetch-rules", "scan", "report", "publish"]);
+    assert_eq!(names, ["fetch-config", "fetch-rules", "scan", "report", "publish", "gate-check"]);
     let scan_env: BTreeSet<String> = steps[2]["env"].as_sequence().map(|v| strings(v)).unwrap_or_default();
     for forbidden in ["GITEA_URL", "QUALGATE_GIT_CREDENTIALS", "QUALGATE_CA_FILE"] {
         assert!(!scan_env.contains(forbidden), "scan must not receive {forbidden}");
@@ -89,4 +89,33 @@ fn publish_attaches_only_this_runs_html_reports() {
     for needle in ["${REPORT_NAME:-${TASKRUN_NAME}}\"-*-analysis-report.html", "--attach-dir /work/attach", "grep -q -- --attach-dir", "exec qualgate publish \"$@\""] {
         assert!(script.contains(needle), "publish script must contain {needle:?}");
     }
+}
+
+#[test]
+fn publish_writes_results_and_leaves_failing_to_gate_check() {
+    let task = task();
+    let script = task["spec"]["steps"][4]["script"].as_str().unwrap();
+    for needle in ["--fail-on-gate false", "printf '' > \"$(results.summary.path)\"", "grep -q -- --summary-result", "--summary-result \"$(results.summary.path)\""] {
+        assert!(script.contains(needle), "publish script must contain {needle:?}");
+    }
+}
+
+/// gate-check 스크립트를 그대로 실행해 종료 코드를 본다.
+#[test]
+fn gate_check_exit_codes() {
+    let task = task();
+    let script = task["spec"]["steps"][5]["script"].as_str().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate");
+    let script = script.replace("$(results.gate.path)", gate.to_str().unwrap());
+    let run = |result: &str, fail_on_gate: &str| {
+        fs::write(&gate, result).unwrap();
+        std::process::Command::new("sh").arg("-c").arg(&script).env("FAIL_ON_GATE", fail_on_gate).output().unwrap().status.code()
+    };
+    assert_eq!(run("passed", "true"), Some(0));
+    assert_eq!(run("failed", "true"), Some(1));
+    assert_eq!(run("failed", "false"), Some(0));
+    assert_eq!(run("", "false"), Some(1));
+    assert_eq!(run("maybe", "true"), Some(1));
+    assert_eq!(run("passed", "yes"), Some(1));
 }

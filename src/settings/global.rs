@@ -1,4 +1,4 @@
-use super::GateCondition;
+use super::{BranchRule, GateCondition};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -10,4 +10,7 @@ pub struct Global {
     pub default_ruleset: String,
     #[serde(default)]
     pub default_gate: Vec<GateCondition>,
+    /// 미등록 저장소에만 적용하는 브랜치 규칙.
+    #[serde(default)]
+    pub branch: Vec<BranchRule>,
 }

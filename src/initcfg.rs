@@ -36,6 +36,7 @@ projects/<owner>/<repo>.toml    프로젝트 하나 = 파일 하나
 
 - 새 룰셋: `rulesets/`에 `<name>.toml`을 만든다. 파일 이름과 `name` 값이 같아야 한다.
 - 새 프로젝트: `projects/<owner>/<repo>.toml`을 만들고 `repo`, `ruleset`을 쓴다. 파일이 없는 저장소는 `qualgate.toml`의 기본값으로 스캔한다.
+- 브랜치별 기준: 프로젝트 파일(미등록 저장소는 `qualgate.toml`)에 `[[branch]]`를 쓴다.
 - 규칙 끄기: 룰셋의 `[languages.<dir>]`에서 `enabled = false` 또는 `disabled_rules = [\"java.system-out\"]`.
 - 규칙 등급·종류 바꾸기: 룰셋의 `[overrides.\"<규칙 ID>\"]`에 `severity`, `kind`.
 - 규칙 ID 목록: `qualgate catalog --json`.

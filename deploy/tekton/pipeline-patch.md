@@ -7,7 +7,7 @@
     name: code-analysis
     params:
       - name: IMAGE
-        value: '{{image_registry}}/{{site.image_project}}/cicd/task/qualgate:0.1.3'
+        value: '{{image_registry}}/{{site.image_project}}/cicd/task/qualgate:0.2.0'
       - name: CONTEXT_DIR
         value: $(params.working-pr-dir)/$(params.code-repo-name)
       - name: GIT_HOST_URL

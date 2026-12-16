@@ -82,7 +82,8 @@ pub fn parse_diff_ex(diff: &str) -> (ChangedLines, bool) {
 
 pub fn parse_diff(diff: &str) -> ChangedLines { parse_diff_ex(diff).0 }
 
-pub fn changed(src: &Path, days: u32) -> Result<Option<ChangedLines>> {
+/// `days`일 전 커밋(기준)과 그 뒤로 바뀐 줄.
+pub fn changed_since(src: &Path, days: u32) -> Result<Option<(String, ChangedLines)>> {
     if git(src, &["rev-parse", "--is-shallow-repository"])?.trim() == "true" { return Ok(None); }
     let before = format!("--before={days} days ago");
     // 병합된 곁가지 커밋이 기준으로 뽑히지 않도록 첫 부모만 따라간다.
@@ -94,7 +95,7 @@ pub fn changed(src: &Path, days: u32) -> Result<Option<ChangedLines>> {
     // cannot be mapped to a file name, so report unmeasured rather than undercount.
     let (c, quoted) = parse_diff_ex(&diff);
     if quoted { return Ok(None); }
-    Ok(Some(c))
+    Ok(Some((base.to_string(), c)))
 }
 
 pub fn head_info(src: &Path) -> Result<(String, Option<String>)> {
@@ -109,6 +110,8 @@ pub fn head_info(src: &Path) -> Result<(String, Option<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn changed(src: &Path, days: u32) -> Result<Option<ChangedLines>> { Ok(changed_since(src, days)?.map(|(_, c)| c)) }
 
     #[test]
     fn parses_added_ranges_and_skips_deleted_files() {

@@ -247,6 +247,7 @@ mod tests {
             active_dirs: vec![], active_rules: vec!["r".into()], gate_conditions: vec![],
             config_source: serde_json::Value::Null, new_hotspots: vec![], new_code_measured: false, coverage_required_missing: false,
             languages: Default::default(),
+            matched: None, new_code: Default::default(),
         }
     }
 

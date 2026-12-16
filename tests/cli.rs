@@ -328,12 +328,16 @@ fn publish_writes_gate_result_and_fail_on_gate_false_returns_zero() {
     value["gate_conditions"] = serde_json::json!([{"metric":"new_issues","op":"gt","value":0.0}]);
     std::fs::write(&result_path, value.to_string()).unwrap();
     let gate_path = out.path().join("gate-result.json");
+    let summary_path = out.path().join("summary.json");
     let (url, h) = stub_gitea("main");
     let output = bin().args(["publish", "--repo", "o/r", "--out"]).arg(out.path())
-        .args(["--gate-result"]).arg(&gate_path).args(["--fail-on-gate", "false"])
+        .args(["--gate-result"]).arg(&gate_path).arg("--summary-result").arg(&summary_path).args(["--fail-on-gate", "false"])
         .env("GITEA_TOKEN", "t").env("GITEA_URL", &url).output().unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(std::fs::read_to_string(gate_path).unwrap(), "failed");
+    let s: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(summary_path).unwrap()).unwrap();
+    assert_eq!((s["v"].clone(), s["gate"].clone(), s["branch"].clone()), (1.into(), "failed".into(), "feature".into()));
+    assert_eq!(s["conditions"], serde_json::json!([{"metric":"new_issues","op":"gt","value":0,"actual":1,"status":"failed"}]));
     assert_eq!(h.join().unwrap(), vec!["GET /api/v1/repos/o/r HTTP/1.1".to_string()]);
 }
 
@@ -542,7 +546,7 @@ fn fetch_config_writes_config_from_gitea_and_warns_when_history_is_unavailable()
     for f in ["qualgate.toml", "rulesets/std.toml", "projects/o/r.toml", "source.json"] { assert!(out.join(f).is_file(), "{f}"); }
     assert!(!out.join("newcode.json").exists());
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(out.join("source.json")).unwrap()).unwrap();
-    assert_eq!(v, serde_json::json!({"config_repo": "qg/cfg", "ref": "main", "config_commit": CFG_SHA, "repo": "o/r", "branch": "main", "registered": true}));
+    assert_eq!(v, serde_json::json!({"config_repo": "qg/cfg", "ref": "main", "config_commit": CFG_SHA, "repo": "o/r", "branch": "main", "registered": true, "ruleset": "std", "matched": null, "new_code": {"mode": "days", "base": null, "target": null}}));
     let log = log.lock().unwrap().clone();
     // 모든 API 호출은 토큰으로 인증하고 같은 설정 커밋에서 파일을 읽는다.
     let api: Vec<_> = log.iter().filter(|l| l.contains("/api/v1/")).collect();
@@ -604,4 +608,52 @@ fn fetch_config_history_setup_failure_only_warns_and_cleans_credentials() {
     assert!(work.is_dir());
     let left: Vec<_> = std::fs::read_dir(&work).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
     assert!(left.iter().all(|n| !n.starts_with(".qualgate-cred-")), "{left:?}");
+}
+
+#[test]
+fn unwritable_summary_does_not_change_the_gate() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_src, out) = scanned_out();
+    let gate_path = out.path().join("gate");
+    let (url, h) = stub_gitea("release");
+    let o = bin().args(["publish", "--repo", "o/r", "--out"]).arg(out.path()).arg("--gate-result").arg(&gate_path)
+        .arg("--summary-result").arg(out.path().join("no-dir/summary"))
+        .env("GITEA_TOKEN", "t").env("GITEA_URL", &url).output().unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("판정 요약"));
+    assert_eq!(std::fs::read_to_string(gate_path).unwrap(), "failed");
+    h.join().unwrap();
+}
+
+#[test]
+fn scan_applies_the_branch_rule_and_only_trusts_fetched_merge_base() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let src = repo();
+    let head = git_out(src.path(), &["rev-parse", "HEAD"]);
+    let cfg = config_copy();
+    let project = cfg.path().join("projects/o/r.toml");
+    let text = std::fs::read_to_string(&project).unwrap();
+    std::fs::write(&project, format!("{text}\n[[branch]]\npattern = \"feature/*\"\nnew_code = \"merge-base\"\n[[branch.gate]]\nmetric = \"issues\"\nop = \"gt\"\nvalue = 9\n")).unwrap();
+    let source = cfg.path().join("source.json");
+    let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&source).unwrap()).unwrap();
+    v["branch"] = "feature/a".into();
+    v["new_code"] = serde_json::json!({"mode": "merge-base", "base": "b0", "target": "main"});
+    std::fs::write(&source, v.to_string()).unwrap();
+
+    // newcode.json이 없으면 작업공간의 30일 이력으로 바꾸지 않는다.
+    let out = tempfile::tempdir().unwrap();
+    let o = scan_cmd(src.path(), cfg.path(), out.path()).output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    let r = read_result(out.path());
+    assert_eq!((r["matched"].as_str(), r["new_code_measured"].as_bool()), (Some("feature/*"), Some(false)));
+    assert_eq!(r["new_code"], serde_json::json!({"mode": "merge-base", "base": null, "target": "main"}));
+    assert_eq!(r["gate_conditions"], serde_json::json!([{"metric": "issues", "op": "gt", "value": 9.0}]));
+
+    std::fs::write(cfg.path().join("newcode.json"), serde_json::json!({"base": "b0", "head": head, "files": {"a.py": [3]}}).to_string()).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    assert!(scan_cmd(src.path(), cfg.path(), out.path()).status().unwrap().success());
+    let r = read_result(out.path());
+    // 3번 줄(print, 핫스팟)만 신규 코드다.
+    assert_eq!((r["metrics"]["new_issues"].as_u64(), r["metrics"]["new_hotspots"].as_u64()), (Some(0), Some(1)));
+    assert_eq!(r["new_code"]["base"], "b0");
 }

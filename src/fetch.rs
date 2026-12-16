@@ -3,8 +3,9 @@
 use crate::catalog::Catalog;
 use crate::gitea::Client;
 use crate::httpcfg::GitEnv;
+use crate::model::NewCodeInfo;
 use crate::newcode::{self, NewCodeFile};
-use crate::settings;
+use crate::settings::{self, NewCodeMode};
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,6 +25,10 @@ pub trait ConfigSource {
 pub trait HistorySource {
     /// `until`(RFC3339) 이전의 마지막 커밋. 받은 이력에 없으면 `None`.
     fn commit_before(&mut self, until: &str) -> Result<Option<String>>;
+    /// 저장소의 기본 브랜치 이름.
+    fn default_branch(&mut self) -> Result<String>;
+    /// 스캔할 커밋이 `target` 브랜치와 갈라진 커밋. 공통 조상이 없으면 `None`.
+    fn merge_base(&mut self, target: &str) -> Result<Option<String>>;
     /// `git diff -U0` 원문.
     fn diff(&mut self, base: &str, head: &str) -> Result<String>;
 }
@@ -69,7 +74,7 @@ pub fn fetch_with(cfg: &mut dyn ConfigSource, hist: Option<&mut dyn HistorySourc
     let project = cfg.get(&project_file)?;
     let mut files = vec![("qualgate.toml".to_string(), global)];
     // 이름을 읽지 못하거나 이름 규칙에 어긋나면 받지 않는다. 오류는 아래 검증이 파일 위치와 함께 낸다.
-    if let Some(name) = ruleset_name(&files[0].1, project.as_deref()).filter(|n| settings::valid_ruleset_name(n)) {
+    if let Some(name) = ruleset_name(&files[0].1, project.as_deref(), &req.branch).filter(|n| settings::valid_ruleset_name(n)) {
         let file = format!("rulesets/{name}.toml");
         if let Some(b) = cfg.get(&file)? { files.push((file, b)); }
     }
@@ -82,22 +87,47 @@ pub fn fetch_with(cfg: &mut dyn ConfigSource, hist: Option<&mut dyn HistorySourc
     let stage = tempfile::Builder::new().prefix(".qualgate-fetch-").tempdir_in(parent)
         .with_context(|| format!("{}에 임시 디렉터리를 만들지 못했습니다", parent.display()))?;
     write_files(stage.path(), &files)?;
-    let res = settings::resolve(stage.path(), &req.repo, catalog).map_err(|errs| {
+    let res = settings::resolve(stage.path(), &req.repo, Some(&req.branch), catalog).map_err(|errs| {
         anyhow!("설정 오류 {}건 (설정 저장소 {}, 커밋 {config_commit}):\n{}", errs.len(), req.config_repo,
             errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n"))
     })?;
 
-    let newcode = match (&req.commit, hist) {
-        (Some(c), Some(h)) => {
-            let until = rfc3339(req.now.checked_sub(DAY * res.project.new_code_days).unwrap_or(UNIX_EPOCH));
-            new_code(h, c, &until).map_err(|m| warn(format!("{m}. 신규 코드는 측정하지 않습니다(scan이 git 이력으로 계산할 수 있으면 그 값을 씁니다)"))).ok()
+    let mut hist = hist;
+    let mut info = NewCodeInfo { mode: res.new_code, base: None, target: res.new_code_base.clone() };
+    if info.mode == NewCodeMode::MergeBase {
+        if info.target.is_none() {
+            match hist.as_mut().map(|h| h.default_branch()) {
+                Some(Ok(b)) => info.target = Some(b),
+                Some(Err(e)) => warn(format!("저장소의 기본 브랜치를 알 수 없습니다: {e:#}")),
+                None => {}
+            }
         }
+        // 대상 브랜치 자신은 갈라진 커밋이 HEAD라 신규 코드가 늘 0줄이 된다. 기간 기준으로 잰다.
+        if info.target.as_deref() == Some(req.branch.as_str()) { info = NewCodeInfo::default(); }
+    }
+    let newcode = match (&req.commit, hist) {
+        (Some(c), Some(h)) => match info.mode {
+            NewCodeMode::Days => {
+                let until = rfc3339(req.now.checked_sub(DAY * res.project.new_code_days).unwrap_or(UNIX_EPOCH));
+                new_code(h, c, &until).map_err(|m| warn(format!("{m}. 신규 코드는 측정하지 않습니다(scan이 git 이력으로 계산할 수 있으면 그 값을 씁니다)"))).ok()
+            }
+            NewCodeMode::MergeBase => info.target.as_deref().and_then(|t| {
+                new_code_from_target(h, c, t).map_err(|m| warn(format!("{m}. 신규 코드는 측정하지 않습니다"))).ok()
+            }),
+        },
         _ => None,
     };
+    if info.mode == NewCodeMode::MergeBase {
+        if newcode.is_none() && (req.commit.is_none() || info.target.is_none()) {
+            warn("브랜치 규칙의 new_code = \"merge-base\" 기준을 구할 수 없어 신규 코드는 측정하지 않습니다".into());
+        }
+        info.base = newcode.as_ref().map(|n| n.base.clone());
+    }
 
     let source = serde_json::json!({
         "config_repo": req.config_repo, "ref": req.git_ref, "config_commit": config_commit,
         "repo": req.repo, "branch": req.branch, "registered": res.registered,
+        "ruleset": res.ruleset.name, "matched": res.matched, "new_code": info,
     });
     let mut extra = vec![("source.json".to_string(), serde_json::to_vec_pretty(&source)?)];
     if let Some(n) = newcode { extra.push(("newcode.json".into(), serde_json::to_vec_pretty(&n)?)); }
@@ -136,13 +166,10 @@ fn write_files(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<()> {
     Ok(())
 }
 
-/// 사용할 룰셋 이름: 프로젝트 파일이 있으면 그 `ruleset`, 없으면 전역 `default_ruleset`.
-fn ruleset_name(global: &[u8], project: Option<&[u8]>) -> Option<String> {
-    let key = |b: &[u8], k: &str| -> Option<String> {
-        let t: toml::Table = toml::from_str(std::str::from_utf8(b).ok()?).ok()?;
-        t.get(k)?.as_str().map(str::to_string)
-    };
-    match project { Some(p) => key(p, "ruleset"), None => key(global, "default_ruleset") }
+/// 사용할 룰셋 이름: 맞은 브랜치 규칙의 `ruleset`, 없으면 프로젝트의 `ruleset`(미등록은 전역 `default_ruleset`).
+fn ruleset_name(global: &[u8], project: Option<&[u8]>, branch: &str) -> Option<String> {
+    let project = match project { Some(p) => Some(std::str::from_utf8(p).ok()?), None => None };
+    settings::ruleset_for(std::str::from_utf8(global).ok()?, project, Some(branch))
 }
 
 /// 신규 코드 범위. 계산할 수 없으면 경고 문구.
@@ -152,6 +179,20 @@ fn new_code(h: &mut dyn HistorySource, commit: &str, until: &str) -> std::result
         Ok(None) => return Err(format!("기준 시각 {until} 이전 커밋을 받은 이력에서 찾지 못했습니다")),
         Err(e) => return Err(format!("신규 코드 기준 커밋을 찾지 못했습니다: {e:#}")),
     };
+    new_code_between(h, base, commit)
+}
+
+/// `target` 브랜치와 갈라진 커밋부터의 신규 코드 범위. 계산할 수 없으면 경고 문구.
+fn new_code_from_target(h: &mut dyn HistorySource, commit: &str, target: &str) -> std::result::Result<NewCodeFile, String> {
+    let base = match h.merge_base(target) {
+        Ok(Some(b)) => b,
+        Ok(None) => return Err(format!("브랜치 {target}와(과) 공통 조상 커밋이 없습니다")),
+        Err(e) => return Err(format!("브랜치 {target}와(과) 갈라진 커밋을 찾지 못했습니다: {e:#}")),
+    };
+    new_code_between(h, base, commit)
+}
+
+fn new_code_between(h: &mut dyn HistorySource, base: String, commit: &str) -> std::result::Result<NewCodeFile, String> {
     let diff = h.diff(&base, commit).map_err(|e| format!("{base}..{commit} diff를 계산하지 못했습니다: {e:#}"))?;
     let (lines, quoted) = newcode::parse_diff_ex(&diff);
     if quoted { return Err("따옴표로 감싼 파일 경로가 있어 변경 줄을 파일에 연결할 수 없습니다".into()); }
@@ -277,7 +318,30 @@ impl GitHistory {
         }
         Ok(())
     }
+
+    /// 갈라진 커밋은 얼마나 오래됐는지 알 수 없으므로 두 브랜치의 이력을 모두 받는다.
+    fn clone_with_target(&self, target: &str) -> Result<()> {
+        if let Some(p) = self.dir.parent() { std::fs::create_dir_all(p).with_context(|| format!("{} 생성 실패", p.display()))?; }
+        let dir = self.dir.as_os_str();
+        let mut args = ["clone", "--quiet", "--bare", "--single-branch", "--no-tags", "--branch", &self.branch, "--", &self.url].map(std::ffi::OsStr::new).to_vec();
+        args.push(dir);
+        self.remote_git(args).map_err(|e| anyhow!("{} (브랜치 {}) 이력을 받지 못했습니다: {e}", self.url, self.branch))?;
+        let spec = format!("+refs/heads/{target}:{TARGET_REF}");
+        let args = [std::ffi::OsStr::new("-C"), dir].into_iter()
+            .chain(["fetch", "--quiet", "--no-tags", "origin", &spec].map(std::ffi::OsStr::new));
+        self.remote_git(args).map_err(|e| anyhow!("{} (브랜치 {target}) 이력을 받지 못했습니다: {e}", self.url))
+    }
+
+    fn ensure_commit(&self) -> Result<()> {
+        if newcode::git(&self.dir, &["cat-file", "-e", &format!("{}^{{commit}}", self.commit)]).is_err() {
+            bail!("커밋 {}이(가) 받은 브랜치 {} 이력에 없습니다", self.commit, self.branch);
+        }
+        Ok(())
+    }
 }
+
+/// 이력 저장소 안에서 대상 브랜치를 두는 자리.
+const TARGET_REF: &str = "refs/qualgate/target";
 
 impl HistorySource for GitHistory {
     fn commit_before(&mut self, until: &str) -> Result<Option<String>> {
@@ -286,13 +350,34 @@ impl HistorySource for GitHistory {
             self.clone(&rfc3339(t.checked_sub(DAY).unwrap_or(UNIX_EPOCH)))?;
             self.cloned = true;
         }
-        if newcode::git(&self.dir, &["cat-file", "-e", &format!("{}^{{commit}}", self.commit)]).is_err() {
-            bail!("커밋 {}이(가) 받은 브랜치 {} 이력에 없습니다", self.commit, self.branch);
-        }
-        // 병합된 곁가지 커밋을 기준으로 고르지 않도록 첫 부모만 따라간다(newcode::changed와 같다).
+        self.ensure_commit()?;
+        // 병합된 곁가지 커밋을 기준으로 고르지 않도록 첫 부모만 따라간다(newcode::changed_since와 같다).
         let base = newcode::git(&self.dir, &["rev-list", "-1", "--first-parent", &format!("--before={until}"), &self.commit, "--"])?;
         let base = base.trim();
         Ok(if base.is_empty() { None } else { Some(base.to_string()) })
+    }
+
+    /// 원격의 `HEAD`가 가리키는 브랜치(Gitea의 기본 브랜치).
+    fn default_branch(&mut self) -> Result<String> {
+        let mut cmd = Command::new("git");
+        cmd.env_remove("GITEA_TOKEN").stdin(Stdio::null());
+        self.env.apply(&mut cmd);
+        let o = cmd.args(["ls-remote", "--symref", "--", &self.url, "HEAD"]).output().context("git 실행 실패")?;
+        if !o.status.success() { bail!("{}: {}", self.url, String::from_utf8_lossy(&o.stderr).trim()); }
+        String::from_utf8_lossy(&o.stdout).lines()
+            .find_map(|l| l.strip_prefix("ref: refs/heads/")?.split('\t').next().map(str::to_string))
+            .with_context(|| format!("{}의 HEAD가 브랜치를 가리키지 않습니다", self.url))
+    }
+
+    fn merge_base(&mut self, target: &str) -> Result<Option<String>> {
+        self.clone_with_target(target)?;
+        self.ensure_commit()?;
+        let o = Command::new("git").env_remove("GITEA_TOKEN").arg("-C").arg(&self.dir).args(["merge-base", &self.commit, TARGET_REF])
+            .output().context("git 실행 실패")?;
+        // 공통 조상이 없으면 출력 없이 1로 끝난다.
+        if o.status.code() == Some(1) && o.stderr.is_empty() { return Ok(None); }
+        if !o.status.success() { bail!("git merge-base: {}", String::from_utf8_lossy(&o.stderr).trim()); }
+        Ok(Some(String::from_utf8_lossy(&o.stdout).trim().to_string()))
     }
 
     fn diff(&mut self, base: &str, head: &str) -> Result<String> {
@@ -341,11 +426,16 @@ mod tests {
     }
 
     enum Base { Found(&'static str), Missing, Fails }
-    struct FakeHistory { base: Base, diff: Result<String, String>, untils: Vec<String> }
+    struct FakeHistory { base: Base, diff: Result<String, String>, untils: Vec<String>, targets: Vec<String> }
     impl HistorySource for FakeHistory {
         fn commit_before(&mut self, until: &str) -> Result<Option<String>> {
             self.untils.push(until.to_string());
             match self.base { Base::Found(b) => Ok(Some(b.into())), Base::Missing => Ok(None), Base::Fails => bail!("history api down") }
+        }
+        fn default_branch(&mut self) -> Result<String> { Ok("main".into()) }
+        fn merge_base(&mut self, target: &str) -> Result<Option<String>> {
+            self.targets.push(target.to_string());
+            match self.base { Base::Found(b) => Ok(Some(b.into())), Base::Missing => Ok(None), Base::Fails => bail!("no such branch") }
         }
         fn diff(&mut self, base: &str, head: &str) -> Result<String> {
             assert_eq!((base, head), ("b0", COMMIT));
@@ -353,7 +443,7 @@ mod tests {
         }
     }
 
-    fn history(base: Base, diff: &str) -> FakeHistory { FakeHistory { base, diff: Ok(diff.into()), untils: vec![] } }
+    fn history(base: Base, diff: &str) -> FakeHistory { FakeHistory { base, diff: Ok(diff.into()), untils: vec![], targets: vec![] } }
 
     /// 2023-11-14T22:13:20Z
     fn now() -> SystemTime { UNIX_EPOCH + Duration::from_secs(1_700_000_000) }
@@ -399,11 +489,12 @@ mod tests {
         assert_eq!(files_in(&out), vec!["projects/o/r.toml", "qualgate.toml", "rulesets/team.toml", "source.json"]);
         assert_eq!(std::fs::read_to_string(out.join("projects/o/r.toml")).unwrap(), PROJECT);
         assert_eq!(json(&out.join("source.json")), serde_json::json!({
-            "config_repo": "qg/cfg", "ref": "main", "config_commit": "cfgsha", "repo": "o/r", "branch": "main", "registered": true
+            "config_repo": "qg/cfg", "ref": "main", "config_commit": "cfgsha", "repo": "o/r", "branch": "main", "registered": true,
+            "ruleset": "team", "matched": null, "new_code": {"mode": "days", "base": null, "target": null}
         }));
         assert!(!cfg.requested.contains(&"rulesets/std.toml".to_string()), "only the used ruleset is fetched");
         // 받은 설정은 scan과 같은 방법으로 읽힌다.
-        assert!(crate::settings::resolve(&out, "o/r", &catalog()).unwrap().registered);
+        assert!(crate::settings::resolve(&out, "o/r", Some("main"), &catalog()).unwrap().registered);
         assert!(no_stage_left(t.path()));
     }
 
@@ -500,7 +591,7 @@ mod tests {
         assert!(out.join("source.json").exists() && !out.join("newcode.json").exists());
         assert!(w.len() == 1 && w[0].contains("history api down") && w[0].contains("측정하지 않습니다"), "{w:?}");
         let out = t.path().join("b");
-        let mut h = FakeHistory { base: Base::Found("b0"), diff: Err("diff failed".into()), untils: vec![] };
+        let mut h = FakeHistory { base: Base::Found("b0"), diff: Err("diff failed".into()), untils: vec![], targets: vec![] };
         let w = run_ok(&mut standard(), &mut h, &req("o/r", Some(COMMIT)), &out);
         assert!(out.join("source.json").exists() && !out.join("newcode.json").exists());
         assert!(w.len() == 1 && w[0].contains("diff failed"), "{w:?}");
@@ -652,5 +743,93 @@ mod tests {
         assert!(e.contains("does not appear to be a git repository") && !e.contains("--depth=1"), "{e}");
         let mut h = git_history(src.path(), COMMIT, work.path());
         assert!(h.commit_before("not a time").is_err());
+    }
+
+    // --- 브랜치 규칙 ---
+
+    fn with_rule(rule: &str) -> FakeConfig {
+        let mut cfg = standard();
+        cfg.files.insert("projects/o/r.toml".into(), format!("{PROJECT}\n[[branch]]\npattern = \"feature/*\"\n{rule}\n"));
+        cfg
+    }
+
+    fn on(branch: &str) -> FetchRequest { FetchRequest { branch: branch.into(), ..req("o/r", Some(COMMIT)) } }
+
+    const DIFF: &str = "--- a/a.py\n+++ b/a.py\n@@ -1,0 +2 @@\n+x\n";
+
+    #[test]
+    fn branch_ruleset_is_the_one_fetched() {
+        let t = tempfile::tempdir().unwrap();
+        let out = t.path().join("out");
+        let mut cfg = with_rule("ruleset = \"std\"");
+        run(&mut cfg, None, &on("feature/a"), &out).unwrap();
+        assert!(out.join("rulesets/std.toml").exists() && !out.join("rulesets/team.toml").exists());
+        let s = json(&out.join("source.json"));
+        assert_eq!((s["matched"].as_str(), s["ruleset"].as_str()), (Some("feature/*"), Some("std")));
+    }
+
+    #[test]
+    fn merge_base_uses_the_target_branch() {
+        for (rule, target) in [("new_code = \"merge-base\"", "main"), ("new_code = \"merge-base\"\nnew_code_base = \"develop\"", "develop")] {
+            let t = tempfile::tempdir().unwrap();
+            let out = t.path().join("out");
+            let mut h = history(Base::Found("b0"), DIFF);
+            assert_eq!(run_ok(&mut with_rule(rule), &mut h, &on("feature/a"), &out), Vec::<String>::new());
+            assert_eq!((h.targets, h.untils.len()), (vec![target.to_string()], 0));
+            assert_eq!(json(&out.join("source.json"))["new_code"], serde_json::json!({"mode": "merge-base", "base": "b0", "target": target}));
+            assert_eq!(json(&out.join("newcode.json"))["files"], serde_json::json!({"a.py": [2]}));
+        }
+    }
+
+    #[test]
+    fn merge_base_failure_does_not_fall_back_to_days() {
+        for base in [Base::Missing, Base::Fails] {
+            let t = tempfile::tempdir().unwrap();
+            let out = t.path().join("out");
+            let mut h = history(base, DIFF);
+            let w = run_ok(&mut with_rule("new_code = \"merge-base\""), &mut h, &on("feature/a"), &out);
+            assert!(w.len() == 1 && w[0].contains("main") && w[0].contains("측정하지 않습니다"), "{w:?}");
+            assert!(h.untils.is_empty() && !out.join("newcode.json").exists());
+            assert_eq!(json(&out.join("source.json"))["new_code"], serde_json::json!({"mode": "merge-base", "base": null, "target": "main"}));
+        }
+    }
+
+    #[test]
+    fn target_branch_itself_is_measured_by_days() {
+        let t = tempfile::tempdir().unwrap();
+        let out = t.path().join("out");
+        let mut h = history(Base::Found("b0"), DIFF);
+        run_ok(&mut with_rule("new_code = \"merge-base\"\nnew_code_base = \"feature/a\""), &mut h, &on("feature/a"), &out);
+        assert_eq!((h.targets.len(), h.untils.len()), (0, 1));
+        assert_eq!(json(&out.join("source.json"))["new_code"]["mode"], "days");
+    }
+
+    #[test]
+    fn git_history_merge_base_ignores_later_target_commits() {
+        let (src, [_, c1, _, c3]) = source_repo();
+        let p = src.path();
+        let date = "2026-01-12T00:00:00Z";
+        // c1에서 갈라진 feature. main은 그 뒤로 c2, c3가 있다.
+        git(p, &["checkout", "-qb", "feature", &c1], date);
+        std::fs::write(p.join("f.txt"), "1\n2\n").unwrap();
+        git(p, &["add", "-A"], date);
+        git(p, &["commit", "-qm", "f"], date);
+        let head = git(p, &["rev-parse", "HEAD"], date);
+        git(p, &["checkout", "-q", "main"], date);
+        let hist = |branch: &str, commit: &str, work: &Path| GitHistory::new(format!("file://{}", p.display()), branch.into(), commit.into(), work.join("history"), GitEnv::empty());
+        let work = tempfile::tempdir().unwrap();
+        let mut h = hist("feature", &head, work.path());
+        assert_eq!(h.default_branch().unwrap(), "main");
+        assert_eq!(h.merge_base("main").unwrap(), Some(c1.clone()));
+        let c = crate::newcode::parse_diff(&h.diff(&c1, &head).unwrap());
+        assert_eq!(c.keys().collect::<Vec<_>>(), vec!["f.txt"]);
+        // 대상 브랜치가 없으면 오류다.
+        let work = tempfile::tempdir().unwrap();
+        assert!(hist("feature", &head, work.path()).merge_base("nope").unwrap_err().to_string().contains("nope"));
+        // 이력이 이어지지 않으면 공통 조상이 없다.
+        git(p, &["checkout", "-q", "--orphan", "island"], date);
+        git(p, &["commit", "-qm", "i"], date);
+        let work = tempfile::tempdir().unwrap();
+        assert_eq!(hist("main", &c3, work.path()).merge_base("island").unwrap(), None);
     }
 }

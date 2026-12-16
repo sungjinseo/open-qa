@@ -1,4 +1,4 @@
-use super::GateCondition;
+use super::{BranchRule, GateCondition};
 use crate::config::{CoverageCfg, DupCfg, PublishCfg, ScanCfg};
 use serde::Deserialize;
 
@@ -24,11 +24,14 @@ pub struct Project {
     pub duplication: DupCfg,
     #[serde(default)]
     pub publish: PublishCfg,
+    /// 위에서부터 처음 맞는 규칙 하나를 쓴다.
+    #[serde(default)]
+    pub branch: Vec<BranchRule>,
 }
 
 impl Project {
     /// 프로젝트 파일이 없는 저장소의 기본값.
-    pub fn unregistered(repo: &str, ruleset: &str, gate: Vec<GateCondition>) -> Project {
+    pub fn unregistered(repo: &str, ruleset: &str, gate: Vec<GateCondition>, branch: Vec<BranchRule>) -> Project {
         Project {
             schema: 1,
             repo: repo.to_string(),
@@ -40,6 +43,7 @@ impl Project {
             coverage: CoverageCfg::default(),
             duplication: DupCfg::default(),
             publish: PublishCfg::default(),
+            branch,
         }
     }
 }

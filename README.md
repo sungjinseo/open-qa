@@ -10,9 +10,9 @@
    ```bash
    mkdir qualgate-config
    docker run --rm -v "$PWD/qualgate-config:/config" \
-     {{image_registry}}/{{site.image_project}}/cicd/task/qualgate:0.1.3 init-config --out /config
+     {{image_registry}}/{{site.image_project}}/cicd/task/qualgate:0.2.0 init-config --out /config
    docker run --rm -v "$PWD/qualgate-config:/config:ro" \
-     {{image_registry}}/{{site.image_project}}/cicd/task/qualgate:0.1.3 validate-config --config-dir /config
+     {{image_registry}}/{{site.image_project}}/cicd/task/qualgate:0.2.0 validate-config --config-dir /config
    ```
 
 3. `qualgate-config`를 Gitea에 push하고 공통 파이프라인에 [pipeline-patch.md](deploy/tekton/pipeline-patch.md)의 `code-analysis` 교체와 파라미터 변경을 적용합니다.
@@ -24,7 +24,7 @@
 
 5. PipelineRun에서 `qualgate-config-repo`를 `owner/qualgate-config` 형식으로 지정합니다. 기존 `gitconfig` workspace의 `.git-credentials`를 통해 설정 저장소 읽기와 대상 저장소 이슈·라벨 쓰기 권한을 제공합니다.
 
-Task는 `fetch-config → fetch-rules → scan → report → publish` 순서로 실행합니다. 프로젝트 테스트는 이 Task 전에 실행해 커버리지 리포트를 만들어야 합니다. `fetch-config`는 설정과 신규 코드 범위를 받고, `scan`은 `/work/out/result.json`에 분석 결과를 씁니다. `report`는 언어별 분석 보고서를 source workspace의 `REPORT_DIR`(기본 `qualgate-report/`)에 쓰고, `publish`는 게이트 결과(`passed` 또는 `failed`)를 Tekton result `gate`에 씁니다.
+Task는 `fetch-config → fetch-rules → scan → report → publish → gate-check` 순서로 실행합니다. 프로젝트 테스트는 이 Task 전에 실행해 커버리지 리포트를 만들어야 합니다. `fetch-config`는 설정과 신규 코드 범위를 받고, `scan`은 `/work/out/result.json`에 분석 결과를 씁니다. `report`는 언어별 분석 보고서를 source workspace의 `REPORT_DIR`(기본 `qualgate-report/`)에 쓰고, `publish`는 게이트 결과(`passed` 또는 `failed`)를 Tekton result `gate`에, 판정 요약 JSON을 `summary`에 씁니다. 게이트 실패로 Task를 끝낼지는 `gate-check`가 `FAIL_ON_GATE`로 정합니다.
 
 ## 설정 저장소
 
@@ -36,7 +36,7 @@ rulesets/<name>.toml          # 언어별 실행 규칙과 끌 규칙
 projects/<owner>/<repo>.toml  # 프로젝트 룰셋, 게이트, 커버리지 설정
 ```
 
-`validate-config`는 저장소의 설정을 전체 검사하고, `catalog --json`은 사용 가능한 규칙 카탈로그를 출력합니다. 대상 코드 저장소의 `.qualgate.toml`은 설정으로 사용하지 않고 발견 시 경고합니다. 설정 기준은 중앙 설정 저장소입니다.
+`validate-config`는 저장소의 설정을 전체 검사하고, `catalog --json`은 사용 가능한 규칙 카탈로그를 출력합니다. 브랜치마다 룰셋, 게이트, 신규 코드 기준을 다르게 하려면 `[[branch]]`를 씁니다([설정 형식 문서](docs/config-format.md) 7장). 0.1.x 이미지는 이 키를 만나면 실패하므로 모든 Task를 0.2.0 이상으로 올린 뒤에 쓰세요. 대상 코드 저장소의 `.qualgate.toml`은 설정으로 사용하지 않고 발견 시 경고합니다. 설정 기준은 중앙 설정 저장소입니다.
 
 ## CLI 명령
 
@@ -48,7 +48,7 @@ projects/<owner>/<repo>.toml  # 프로젝트 룰셋, 게이트, 커버리지 설
 | `fetch-config --repo <owner/repo> --branch <branch> --commit <sha> --config-repo <owner/repo> --ref <ref> --out <dir>` | Gitea에서 설정과 신규 코드 정보를 받음 |
 | `scan --src <dir> --config <dir> --out <dir>` | 네트워크 없이 코드를 분석하고 `result.json` 생성 |
 | `report --out <dir> [--src <dir>] [--format html,md,xlsx] [--report-dir <dir>] [--name <prefix>]` | `result.json`으로 언어별 분석 보고서 생성 |
-| `publish --repo <owner/repo> --out <dir> [--gate-result <file>] [--fail-on-gate true|false]` | 게이트 판정 및 기본 브랜치의 Gitea 이슈 동기화 |
+| `publish --repo <owner/repo> --out <dir> [--gate-result <file>] [--summary-result <file>] [--fail-on-gate true|false]` | 게이트 판정 및 기본 브랜치의 Gitea 이슈 동기화 |
 
 `publish`의 `--gate-result`는 줄바꿈 없는 `passed` 또는 `failed`를 씁니다. 게이트 실패 종료 코드는 기본적으로 1이며, `--fail-on-gate false`면 결과는 `failed`로 남기고 종료 코드 0을 반환합니다.
 

@@ -1,5 +1,5 @@
 use crate::catalog::Kind;
-use crate::settings::GateCondition;
+use crate::settings::{GateCondition, NewCodeMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -134,6 +134,16 @@ pub struct PublishConfig {
     pub issues: IssueMode,
 }
 
+/// 신규 코드를 잰 기준.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NewCodeInfo {
+    pub mode: NewCodeMode,
+    /// 기준 커밋. 구하지 못했으면 `None`.
+    pub base: Option<String>,
+    /// `merge-base`의 대상 브랜치. `days`거나 이름을 얻지 못했으면 `None`.
+    pub target: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanResult {
     pub schema: u32,
@@ -160,6 +170,11 @@ pub struct ScanResult {
     /// 보고서 언어 키별 분량과 지표. 이 필드 도입 전 결과에는 없다.
     #[serde(default)]
     pub languages: BTreeMap<String, LangStats>,
+    /// 맞은 브랜치 규칙의 패턴. 이 필드 도입 전 결과에는 없다.
+    #[serde(default)]
+    pub matched: Option<String>,
+    #[serde(default)]
+    pub new_code: NewCodeInfo,
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
-use super::{ConfigError, GateCondition, Global, Metric, Project, Resolved, Ruleset, DEFAULT_GATE};
+use super::branch::{matcher, matching, valid_branch_name};
+use super::{BranchRule, ConfigError, GateCondition, Global, Metric, NewCodeMode, Project, Resolved, Ruleset, DEFAULT_GATE};
 use crate::catalog::Catalog;
 use crate::config::{position, validate_dup, validate_publish};
 use serde::de::DeserializeOwned;
@@ -90,6 +91,36 @@ fn validate_gate(file: &str, gate: &[GateCondition], errs: &mut Errs) {
         }
     }
 }
+
+/// 패턴과 대상 브랜치 이름의 최대 길이(바이트). 결과 요약(`summary`)의 크기를 묶는다.
+const MAX_PATTERN: usize = 255;
+
+fn validate_branches(file: &str, rules: &[BranchRule], errs: &mut Errs) {
+    let mut seen = BTreeSet::new();
+    for (i, r) in rules.iter().enumerate() {
+        let at = format!("branch {}번째('{}')", i + 1, r.pattern.chars().take(60).collect::<String>());
+        if r.pattern.trim().is_empty() {
+            err(errs, file, format!("{at}: pattern이 비어 있습니다"));
+        } else if r.pattern.len() > MAX_PATTERN {
+            err(errs, file, format!("{at}: pattern은 {MAX_PATTERN}바이트 이하여야 합니다"));
+        } else if matcher(&r.pattern).is_err() {
+            err(errs, file, format!("{at}: pattern 형식 오류"));
+        }
+        if !seen.insert(&r.pattern) { err(errs, file, format!("{at}: 같은 pattern이 두 번 쓰였습니다")); }
+        if let Some(b) = &r.new_code_base {
+            if r.new_code != NewCodeMode::MergeBase {
+                err(errs, file, format!("{at}: new_code_base는 new_code = \"merge-base\"일 때만 쓸 수 있습니다"));
+            }
+            if !valid_branch_name(b) { err(errs, file, format!("{at}: new_code_base가 올바른 브랜치 이름이 아닙니다")); }
+        }
+        match &r.gate {
+            Some(g) if g.is_empty() => err(errs, file, format!("{at}: gate가 비어 있습니다. 원래 게이트를 쓰려면 gate를 지우세요")),
+            Some(g) => validate_gate(&format!("{file}: {at}"), g, errs),
+            None => {}
+        }
+    }
+}
+
 pub(crate) fn valid_ruleset_name(n: &str) -> bool {
     let b = n.as_bytes();
     !b.is_empty()
@@ -101,6 +132,7 @@ pub(crate) fn valid_ruleset_name(n: &str) -> bool {
 fn validate_global(file: &str, g: &Global, errs: &mut Errs) {
     check_schema(file, g.schema, errs);
     validate_gate(file, &g.default_gate, errs);
+    validate_branches(file, &g.branch, errs);
 }
 
 fn validate_ruleset(file: &str, stem: &str, r: &Ruleset, catalog: &Catalog, errs: &mut Errs) {
@@ -138,6 +170,7 @@ fn validate_project(file: &str, expected_repo: &str, p: &mut Project, errs: &mut
         err(errs, file, format!("new_code_days는 1~3650이어야 합니다 (현재 {})", p.new_code_days));
     }
     validate_gate(file, &p.gate, errs);
+    validate_branches(file, &p.branch, errs);
     if let Err(e) = validate_dup(&p.duplication) { err(errs, file, e.to_string()); }
     if let Err(e) = validate_publish(&mut p.publish) { err(errs, file, e.to_string()); }
 }
@@ -244,6 +277,14 @@ fn load_global(dir: &Path, errs: &mut Errs) -> Option<Global> {
     Some(g)
 }
 
+fn check_branch_rulesets(file: &str, rules: &[BranchRule], names: &[String], errs: &mut Errs) {
+    for r in rules {
+        if let Some(n) = r.ruleset.as_ref().filter(|n| !names.contains(n)) {
+            err(errs, file, format!("branch '{}': ruleset '{n}' 룰셋이 없습니다", r.pattern));
+        }
+    }
+}
+
 /// 설정 저장소 전체를 검증한다. 오류는 모두 모아서 돌려준다.
 pub fn load_dir_all(dir: &Path, catalog: &Catalog) -> Result<(), Vec<ConfigError>> {
     let mut errs = Vec::new();
@@ -256,12 +297,14 @@ pub fn load_dir_all(dir: &Path, catalog: &Catalog) -> Result<(), Vec<ConfigError
         if !g.default_ruleset.is_empty() && !names.contains(&g.default_ruleset) {
             err(&mut errs, "qualgate.toml", format!("default_ruleset '{}' 룰셋이 없습니다", g.default_ruleset));
         }
+        check_branch_rulesets("qualgate.toml", &g.branch, &names, &mut errs);
     }
     for repo in project_repos(dir, &mut errs) {
         if let Some(p) = load_project(dir, &repo, &mut errs) {
             if !names.contains(&p.ruleset) {
                 err(&mut errs, &format!("projects/{repo}.toml"), format!("ruleset '{}' 룰셋이 없습니다", p.ruleset));
             }
+            check_branch_rulesets(&format!("projects/{repo}.toml"), &p.branch, &names, &mut errs);
         }
     }
     if errs.is_empty() { Ok(()) } else { Err(errs) }
@@ -274,8 +317,17 @@ pub(crate) fn valid_repo(repo: &str) -> bool {
     matches!(repo.split_once('/'), Some((o, r)) if ok(o) && ok(r))
 }
 
-/// 저장소 하나에 적용할 설정을 모은다. 프로젝트 파일이 없으면 전역 기본값을 쓴다.
-pub fn resolve(dir: &Path, repo: &str, catalog: &Catalog) -> Result<Resolved, Vec<ConfigError>> {
+/// 설정 파일 원문에서 쓸 룰셋 이름을 고른다(`resolve`와 같은 규칙). 형식이 틀리면 `None`.
+pub fn ruleset_for(global: &str, project: Option<&str>, branch: Option<&str>) -> Option<String> {
+    let (name, rules) = match project {
+        Some(p) => { let p: Project = toml::from_str(p).ok()?; (p.ruleset, p.branch) }
+        None => { let g: Global = toml::from_str(global).ok()?; (g.default_ruleset, g.branch) }
+    };
+    Some(matching(&rules, branch).and_then(|r| r.ruleset.clone()).unwrap_or(name))
+}
+
+/// 저장소의 브랜치 하나에 적용할 설정을 모은다. 프로젝트 파일이 없으면 전역 기본값과 전역 브랜치 규칙을 쓴다.
+pub fn resolve(dir: &Path, repo: &str, branch: Option<&str>, catalog: &Catalog) -> Result<Resolved, Vec<ConfigError>> {
     let mut errs = Vec::new();
     if !valid_repo(repo) {
         err(&mut errs, "repo", format!("저장소 이름은 owner/repo 형식이어야 합니다: {repo}"));
@@ -283,7 +335,7 @@ pub fn resolve(dir: &Path, repo: &str, catalog: &Catalog) -> Result<Resolved, Ve
     }
     let Some(global) = load_global(dir, &mut errs) else { return Err(errs) };
     let registered = dir.join("projects").join(format!("{repo}.toml")).symlink_metadata().is_ok();
-    let project = if registered {
+    let mut project = if registered {
         load_project(dir, repo, &mut errs)
     } else if global.default_ruleset.is_empty() {
         err(&mut errs, "qualgate.toml", "default_ruleset이 비어 있어 미등록 저장소를 스캔할 수 없습니다");
@@ -294,11 +346,21 @@ pub fn resolve(dir: &Path, repo: &str, catalog: &Catalog) -> Result<Resolved, Ve
         } else {
             global.default_gate.clone()
         };
-        Some(Project::unregistered(repo, &global.default_ruleset, gate))
+        Some(Project::unregistered(repo, &global.default_ruleset, gate, global.branch.clone()))
     };
+    let rule = project.as_ref().and_then(|p| matching(&p.branch, branch)).cloned();
+    if let (Some(p), Some(r)) = (project.as_mut(), &rule) {
+        if let Some(n) = &r.ruleset { p.ruleset = n.clone(); }
+        if let Some(g) = &r.gate { p.gate = g.clone(); }
+    }
     let ruleset = project.as_ref().and_then(|p| load_ruleset(dir, &p.ruleset, catalog, &mut errs));
     match (project, ruleset) {
-        (Some(project), Some(ruleset)) if errs.is_empty() => Ok(Resolved { global, ruleset, project, registered }),
+        (Some(project), Some(ruleset)) if errs.is_empty() => Ok(Resolved {
+            global, ruleset, project, registered,
+            matched: rule.as_ref().map(|r| r.pattern.clone()),
+            new_code: rule.as_ref().map_or(NewCodeMode::Days, |r| r.new_code),
+            new_code_base: rule.and_then(|r| r.new_code_base),
+        }),
         _ => Err(errs),
     }
 }
@@ -454,7 +516,7 @@ mod tests {
 
     #[test]
     fn resolve_unregistered_uses_defaults() {
-        let r = resolve(&fixtures("good", ""), "team-z/new-repo", &catalog()).unwrap();
+        let r = resolve(&fixtures("good", ""), "team-z/new-repo", None, &catalog()).unwrap();
         assert!(!r.registered);
         assert_eq!(r.project.ruleset, "backend-standard");
         assert_eq!(r.project.repo, "team-z/new-repo");
@@ -466,7 +528,7 @@ mod tests {
     fn resolve_unregistered_with_empty_default_gate_uses_builtin() {
         let d = good_copy();
         put(d.path(), "qualgate.toml", "schema = 1\ndefault_ruleset = \"backend-standard\"\n");
-        let r = resolve(d.path(), "team-z/new-repo", &catalog()).unwrap();
+        let r = resolve(d.path(), "team-z/new-repo", None, &catalog()).unwrap();
         assert_eq!(r.project.gate.len(), 4);
         assert_eq!(r.project.gate[2].metric, Metric::NewCoverage);
         assert_eq!(r.project.gate[2].value, 80.0);
@@ -476,13 +538,13 @@ mod tests {
     fn resolve_unregistered_without_default_ruleset_is_error() {
         let d = good_copy();
         put(d.path(), "qualgate.toml", "schema = 1\ndefault_ruleset = \"\"\n");
-        let e = resolve(d.path(), "team-z/new-repo", &catalog()).unwrap_err();
+        let e = resolve(d.path(), "team-z/new-repo", None, &catalog()).unwrap_err();
         assert!(has(&e, "qualgate.toml", "default_ruleset"), "{e:?}");
     }
 
     #[test]
     fn resolve_registered_keeps_project_values_and_defaults() {
-        let r = resolve(&fixtures("good", ""), "team-a/order-service", &catalog()).unwrap();
+        let r = resolve(&fixtures("good", ""), "team-a/order-service", None, &catalog()).unwrap();
         assert!(r.registered);
         assert_eq!(r.project.languages, Some(vec!["java".to_string()]));
         assert_eq!(r.project.gate.len(), 2);
@@ -492,8 +554,8 @@ mod tests {
 
     #[test]
     fn resolve_rejects_malformed_repo_names() {
-        assert!(resolve(&fixtures("good", ""), "../x/y", &catalog()).is_err());
-        assert!(resolve(&fixtures("good", ""), "a/b/c", &catalog()).is_err());
+        assert!(resolve(&fixtures("good", ""), "../x/y", None, &catalog()).is_err());
+        assert!(resolve(&fixtures("good", ""), "a/b/c", None, &catalog()).is_err());
     }
 
     #[test]
@@ -524,11 +586,11 @@ mod tests {
         copy_dir(&fixtures("good", ""), &cfg);
         put(outer.path(), "x/y.toml", "schema = 1\nname = \"y\"\n");
         put(&cfg, "projects/team-a/evil.toml", "schema = 1\nrepo = \"team-a/evil\"\nruleset = \"../../x/y\"\n");
-        let e = resolve(&cfg, "team-a/evil", &catalog()).unwrap_err();
+        let e = resolve(&cfg, "team-a/evil", None, &catalog()).unwrap_err();
         assert!(has(&e, "rulesets/../../x/y.toml", "이름 규칙"), "{e:?}");
         assert!(!e.iter().any(|x| x.message.contains("파일 이름")), "file was read: {e:?}");
         put(&cfg, "qualgate.toml", "schema = 1\ndefault_ruleset = \"../../x/y\"\n");
-        let e = resolve(&cfg, "team-z/new", &catalog()).unwrap_err();
+        let e = resolve(&cfg, "team-z/new", None, &catalog()).unwrap_err();
         assert!(!e.iter().any(|x| x.message.contains("파일 이름")), "file was read: {e:?}");
     }
 
@@ -643,5 +705,71 @@ mod tests {
         put(outside.path(), "g.toml", "schema = 1\n");
         symlink(outside.path().join("g.toml"), d.path().join("qualgate.toml")).unwrap();
         assert!(has(&errors(d.path()), "qualgate.toml", "심볼릭"));
+    }
+
+    const STRICT: &str = "schema = 1\nname = \"strict\"\n";
+    const RULES: &str = "\n[[branch]]\npattern = \"release/*\"\nruleset = \"strict\"\n[[branch.gate]]\nmetric = \"issues\"\nop = \"gt\"\nvalue = 3\n\n[[branch]]\npattern = \"feature/**\"\nnew_code = \"merge-base\"\nnew_code_base = \"develop\"\n";
+
+    fn append(dir: &Path, file: &str, extra: &str) {
+        let p = dir.join(file);
+        let s = std::fs::read_to_string(&p).unwrap();
+        std::fs::write(p, format!("{s}{extra}")).unwrap();
+    }
+
+    #[test]
+    fn project_branch_rule_replaces_ruleset_gate_and_new_code() {
+        let d = good_copy();
+        put(d.path(), "rulesets/strict.toml", STRICT);
+        append(d.path(), "projects/team-a/order-service.toml", RULES);
+        load_dir_all(d.path(), &catalog()).unwrap();
+        let get = |b: Option<&str>| resolve(d.path(), "team-a/order-service", b, &catalog()).unwrap();
+        let base = get(None);
+        let r = get(Some("release/1.0"));
+        assert_eq!((r.matched.as_deref(), r.ruleset.name.as_str(), r.new_code), (Some("release/*"), "strict", NewCodeMode::Days));
+        assert_eq!(r.project.gate, vec![GateCondition { metric: Metric::Issues, op: crate::settings::Op::Gt, value: 3.0 }]);
+        // gate와 ruleset이 없는 규칙은 원래 값을 쓴다.
+        let f = get(Some("feature/a/b"));
+        assert_eq!((f.matched.as_deref(), f.new_code, f.new_code_base.as_deref()), (Some("feature/**"), NewCodeMode::MergeBase, Some("develop")));
+        assert_eq!((&f.project.gate, &f.ruleset.name), (&base.project.gate, &base.ruleset.name));
+        let m = get(Some("main"));
+        assert_eq!((m.matched, m.new_code, &m.project.gate), (None, NewCodeMode::Days, &base.project.gate));
+    }
+
+    #[test]
+    fn global_branch_rules_apply_to_unregistered_repos_only() {
+        let d = good_copy();
+        put(d.path(), "rulesets/strict.toml", STRICT);
+        append(d.path(), "qualgate.toml", RULES);
+        load_dir_all(d.path(), &catalog()).unwrap();
+        let un = resolve(d.path(), "team-z/new-repo", Some("release/1"), &catalog()).unwrap();
+        assert_eq!((un.matched.as_deref(), un.ruleset.name.as_str(), un.project.gate.len()), (Some("release/*"), "strict", 1));
+        let reg = resolve(d.path(), "team-a/order-service", Some("release/1"), &catalog()).unwrap();
+        assert_eq!((reg.matched.as_deref(), reg.ruleset.name.as_str()), (None, "backend-standard"));
+    }
+
+    #[test]
+    fn bad_branch_rules_are_errors() {
+        let long = "a".repeat(256);
+        for (extra, want) in [
+            ("pattern = \"\"", "비어 있습니다"),
+            ("pattern = \"[\"", "형식 오류"),
+            (&*format!("pattern = \"{long}\""), "255바이트"),
+            ("pattern = \"a\"\n[[branch]]\npattern = \"a\"", "두 번"),
+            ("pattern = \"a\"\nnew_code_base = \"main\"", "merge-base"),
+            ("pattern = \"a\"\nnew_code = \"merge-base\"\nnew_code_base = \"\"", "브랜치 이름"),
+            ("pattern = \"a\"\ngate = []", "gate가 비어"),
+            ("pattern = \"a\"\nruleset = \"nope\"", "nope"),
+            ("pattern = \"a\"\n[[branch.gate]]\nmetric = \"coverage\"\nop = \"lt\"\nvalue = 101", "0~100"),
+            ("pattern = \"a\"\nnew_code = \"yesterday\"", "형식 오류"),
+            ("pattern = \"a\"\nunknown = 1", "형식 오류"),
+            ("ruleset = \"backend-standard\"", "형식 오류"),
+        ] {
+            for file in ["qualgate.toml", "projects/team-a/order-service.toml"] {
+                let d = good_copy();
+                append(d.path(), file, &format!("\n[[branch]]\n{extra}\n"));
+                let e = load_dir_all(d.path(), &catalog()).unwrap_err();
+                assert!(e.iter().any(|e| e.file.starts_with(file) && e.to_string().contains(want)), "{extra}: {e:?}");
+            }
+        }
     }
 }

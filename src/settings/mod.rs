@@ -1,13 +1,15 @@
 //! 설정 저장소(전역 설정, 룰셋, 프로젝트)의 형식과 검증.
+mod branch;
 mod global;
 mod project;
 mod ruleset;
 mod validate;
 
+pub use branch::{BranchRule, NewCodeMode};
 pub use global::Global;
 pub use project::Project;
 pub use ruleset::{LanguageSel, RuleOverride, Ruleset};
-pub use validate::{load_dir_all, resolve};
+pub use validate::{load_dir_all, resolve, ruleset_for};
 pub(crate) use validate::{valid_repo, valid_ruleset_name};
 
 use serde::{Deserialize, Serialize};
@@ -49,8 +51,15 @@ impl fmt::Display for ConfigError {
 }
 impl std::error::Error for ConfigError {}
 
+/// 저장소와 브랜치에 적용할 설정. `project`의 `ruleset`과 `gate`에는 맞은 브랜치 규칙이 이미 반영되어 있다.
 #[derive(Debug, Clone)]
-pub struct Resolved { pub global: Global, pub ruleset: Ruleset, pub project: Project, pub registered: bool }
+pub struct Resolved {
+    pub global: Global, pub ruleset: Ruleset, pub project: Project, pub registered: bool,
+    /// 맞은 브랜치 규칙의 패턴.
+    pub matched: Option<String>,
+    pub new_code: NewCodeMode,
+    pub new_code_base: Option<String>,
+}
 
 impl Metric {
     /// 설정 파일에 쓰는 이름.

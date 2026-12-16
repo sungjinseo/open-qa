@@ -8,7 +8,7 @@ spec:
   params:
     - name: IMAGE
       type: string
-      default: '{{image_registry}}/{{site.image_project}}/cicd/task/qualgate:0.1.3'
+      default: '{{image_registry}}/{{site.image_project}}/cicd/task/qualgate:0.2.0'
     - name: CONTEXT_DIR
       type: string
     - name: GIT_HOST_URL
@@ -64,6 +64,8 @@ spec:
   results:
     - name: gate
       description: Quality gate result, passed or failed.
+    - name: summary
+      description: Gate summary as one-line JSON (docs/config-format.md). Empty when the image does not support it or it could not be written.
   volumes:
     - name: work
       emptyDir: {}
@@ -217,8 +219,6 @@ spec:
           value: $(params.REPO_ORG)
         - name: REPO_NAME
           value: $(params.REPO_NAME)
-        - name: FAIL_ON_GATE
-          value: $(params.FAIL_ON_GATE)
         - name: CRT_FILENAME
           value: $(params.CRT_FILENAME)
         - name: REPORT_DIR
@@ -233,7 +233,13 @@ spec:
         if [ "$(workspaces.ssl-ca-directory.bound)" = "true" ]; then
           export QUALGATE_CA_FILE="$(workspaces.ssl-ca-directory.path)/${CRT_FILENAME}"
         fi
-        set -- --repo "${REPO_ORG}/${REPO_NAME}" --out /work/out --gate-result "$(results.gate.path)" --fail-on-gate "${FAIL_ON_GATE}"
+        # A failed gate still exits 0 here so the results are written by a successful step; gate-check applies FAIL_ON_GATE.
+        set -- --repo "${REPO_ORG}/${REPO_NAME}" --out /work/out --gate-result "$(results.gate.path)" --fail-on-gate false
+        printf '' > "$(results.summary.path)"
+        # Images older than --summary-result leave the summary empty.
+        if qualgate publish --help 2>/dev/null | grep -q -- --summary-result; then
+          set -- "$@" --summary-result "$(results.summary.path)"
+        fi
         # Attach this run's HTML reports to the summary issue (a reused workspace may hold older runs' reports).
         # Images older than --attach-dir skip it.
         if qualgate publish --help 2>/dev/null | grep -q -- --attach-dir; then
@@ -247,3 +253,23 @@ spec:
       volumeMounts:
         - name: work
           mountPath: /work
+    - name: gate-check
+      image: $(params.IMAGE)
+      env:
+        - name: FAIL_ON_GATE
+          value: $(params.FAIL_ON_GATE)
+      script: |
+        #!/bin/sh
+        set -eu
+        case "${FAIL_ON_GATE}" in
+          true|false) ;;
+          *) echo "FAIL_ON_GATE must be true or false: '${FAIL_ON_GATE}'" >&2; exit 1 ;;
+        esac
+        gate="$(cat "$(results.gate.path)")"
+        case "${gate}" in
+          passed) echo "quality gate: passed" ;;
+          failed)
+            echo "quality gate: failed (FAIL_ON_GATE=${FAIL_ON_GATE})" >&2
+            if [ "${FAIL_ON_GATE}" = true ]; then exit 1; fi ;;
+          *) echo "unexpected quality gate result: '${gate}'" >&2; exit 1 ;;
+        esac

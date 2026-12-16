@@ -17,6 +17,7 @@ pub mod rules;
 pub mod scan;
 pub mod select;
 pub mod settings;
+pub mod summary;
 pub mod sync;
 pub mod track;
 pub mod vue;

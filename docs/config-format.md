@@ -48,6 +48,8 @@ value = 0
 - `default_ruleset`이 비어 있으면 미등록 저장소는 오류이며 `fetch-config`가 종료 코드 2로 끝난다.
 - `default_gate`가 비어 있으면 내장 기본 게이트를 쓴다: `new_issues gt 0`, `new_hotspots_reviewed lt 100`, `new_coverage lt 80`, `new_duplicated_lines gt 3`.
 
+- `[[branch]]`는 미등록 저장소에만 적용하는 브랜치 규칙이다(7장). 등록된 프로젝트에는 적용하지 않는다.
+
 ## 4. 규칙 카탈로그와 이슈 종류
 
 규칙은 `rules/<디렉터리>/<이름>.yaml`이고 규칙 ID는 `<디렉터리>.<이름>`이다. 카탈로그는 이 파일들의 메타데이터를 읽어 만들며, 버전은 `qualgate` 패키지 버전이다. `qualgate catalog --json`의 각 항목은 다음 필드를 가진다.
@@ -175,7 +177,41 @@ labels = []
 - `[scan]`의 기본값은 `exclude = ["**/node_modules/**", "**/build/**", "**/dist/**", "**/vendor/**"]`, `test_paths = ["**/src/test/**", "**/*_test.go", "**/test_*.py", "**/*.spec.*", "**/*.test.*"]`다.
 - 위 표에 없는 키(예: 옛 `.qualgate.toml`의 `[rules]`, `[new_code]`, `[gate]` 표)는 모르는 키로 오류다.
 
-## 7. 게이트 지표
+## 7. 브랜치 규칙 `[[branch]]`
+
+브랜치 이름에 따라 룰셋, 게이트, 신규 코드 기준을 바꾼다. 프로젝트 파일과 `qualgate.toml`에 같은 형식으로 쓴다. 0.2.0부터 지원한다.
+
+```toml
+[[branch]]
+pattern = "feature/*"          # 필수
+ruleset = "relaxed"            # 선택. 없으면 원래 룰셋
+new_code = "merge-base"        # 선택. "days"(기본) 또는 "merge-base"
+new_code_base = "develop"      # 선택. merge-base의 대상 브랜치. 없으면 저장소의 기본 브랜치
+
+[[branch.gate]]                # 선택. 하나도 없으면 원래 게이트
+metric = "new_issues"
+op = "gt"
+value = 5
+```
+
+- 위에서부터 처음 맞는 규칙 하나만 쓴다. 맞는 규칙이 없으면 원래 설정 그대로다.
+- 프로젝트 파일이 있으면 그 파일의 규칙만, 없으면 `qualgate.toml`의 규칙만 본다.
+- `pattern`은 `fetch-config --branch` 값과 대소문자까지 비교한다. `*`는 `/`를 넘지 않고 `**`는 넘는다(`release/*`는 `release/1/2`에 맞지 않고 `release/**`는 맞는다). `refs/heads/`는 떼지 않는다.
+- `gate`는 원래 게이트와 합치지 않고 통째로 바꾼다.
+- TOML에서 `[[branch]]` 뒤에 쓴 키는 그 표에 속한다. `repo`, `ruleset` 같은 최상위 키는 `[[branch]]`보다 앞에 둔다.
+
+신규 코드 기준:
+
+- `days`: 브랜치의 첫 부모 이력에서 `new_code_days`일 전 커밋 이후의 변경.
+- `merge-base`: 대상 브랜치와 갈라진 커밋 이후의 변경. `fetch-config`가 두 브랜치의 이력을 모두 받아 계산하므로 `--commit`이 필요하고 `days`보다 느릴 수 있다.
+- 현재 브랜치가 대상 브랜치와 같으면 `days`로 잰다. 갈라진 커밋이 HEAD 자신이라 신규 코드가 늘 0줄이 되기 때문이다.
+- 갈라진 커밋을 구하지 못하면(대상 브랜치 없음, 공통 조상 없음, 이력 받기 실패) 경고를 내고 신규 코드를 측정하지 않는다. `days`로 바꾸지 않는다. 측정하지 못한 조건은 건너뛰므로 **게이트가 통과할 수 있다.**
+
+기본 브랜치가 아니면 검토 라벨을 읽지 않으므로 `new_hotspots_reviewed` 조건은 건너뛴다.
+
+0.1.x 이미지는 `[[branch]]`를 모르는 키로 보고 종료 코드 2로 끝난다. `qualgate.toml`에 넣으면 모든 저장소가 실패하므로, 모든 Task를 0.2.0 이상으로 올린 뒤에 넣는다. 이미지를 내릴 때는 `[[branch]]`를 먼저 지운다.
+
+## 8. 게이트 지표
 
 조건은 "참이면 실패"로 읽는다. `gt`는 초과, `lt`는 미만이다. `op`는 이 둘뿐이다.
 
@@ -189,11 +225,11 @@ labels = []
 | `coverage` | 전체 커버리지 | % |
 | `duplicated_lines` | 전체 중복 줄 비율 | % |
 
-- 값은 유한한 수여야 하고 음수는 오류다. 비율 지표의 값은 0~100, 건수 지표(`new_issues`, `issues`)의 값은 0 이상 정수이면서 1,000,000 이하여야 한다. 같은 지표를 한 게이트(전역 `default_gate` 또는 한 프로젝트의 `gate`) 안에서 두 번 쓰면 오류다. 전역 게이트와 프로젝트 게이트는 따로 검사한다.
+- 값은 유한한 수여야 하고 음수는 오류다. 비율 지표의 값은 0~100, 건수 지표(`new_issues`, `issues`)의 값은 0 이상 정수이면서 1,000,000 이하여야 한다. 같은 지표를 한 게이트(전역 `default_gate`, 한 프로젝트의 `gate`, 한 브랜치 규칙의 `gate`) 안에서 두 번 쓰면 오류다. 전역 게이트와 프로젝트 게이트는 따로 검사한다.
 - 측정하지 못한 지표의 조건은 건너뛴다. `coverage.required = true`이고 커버리지를 측정하지 못하면 커버리지 조건은 실패다.
 - 기존의 "변경 줄의 차단 등급 위반 0건" 조건은 `new_issues`로 대체되었고 `blocking_severities` 설정은 없다.
 
-## 8. 검증 규칙 요약
+## 9. 검증 규칙 요약
 
 `validate-config`가 검사하는 항목이다. 오류는 파일 경로와 함께 모두 출력한다.
 
@@ -209,8 +245,31 @@ labels = []
 10. 프로젝트의 `new_code_days`가 1~3650이다.
 11. `duplication.block_lines`, `duplication.min_tokens`가 1 이상이다.
 12. `publish.labels`에 `qualgate:ignored`가 없다. (`publish.max_new_issues`는 오류가 아니라 1~100으로 조정하고 경고를 낸다.)
+13. 브랜치 규칙: `pattern`이 비어 있지 않고 255바이트 이하의 올바른 패턴이며 한 파일 안에서 중복되지 않는다. `ruleset`이 존재하는 룰셋을 가리킨다. `new_code`가 `days` 또는 `merge-base`다. `new_code_base`는 `merge-base`일 때만 쓰고 올바른 브랜치 이름이다. `gate`를 쓰면 비어 있지 않고 8번을 지킨다.
 
-## 9. 예시 파일
+## 10. 판정 요약 `publish --summary-result`
+
+`publish`가 판정 결과를 한 줄 JSON으로 쓴다. Tekton Task는 이것을 result `summary`로 남긴다. 아래는 보기 좋게 줄을 나눈 예다.
+
+```json
+{"v":1,"repo":"o/r","branch":"feature/x","commit":"<전체 sha>","matched":"feature/*",
+ "new_code":{"mode":"merge-base","base":"<전체 sha>","target":"develop"},
+ "gate":"failed",
+ "conditions":[
+  {"metric":"new_issues","op":"gt","value":5,"actual":7,"status":"failed"},
+  {"metric":"new_hotspots_reviewed","op":"lt","value":100,"actual":null,"status":"skipped","reason":"not_default_branch"}],
+ "metrics":{"new_issues":7,"issues":40,"new_hotspots":1,"new_coverage":null,"coverage":null,"new_duplicated_lines":0,"duplicated_lines":2.1},
+ "truncated":false}
+```
+
+- `matched`는 맞은 브랜치 규칙의 `pattern`이고 없으면 `null`이다. `days`면 `new_code.target`은 `null`이다. 기준 커밋을 구하지 못하면 `new_code.base`가 `null`이다.
+- `status`는 `passed`, `failed`, `skipped`다. 숫자는 소수 넷째 자리로 반올림하므로 통과 여부는 `status`로 판단한다.
+- `reason`은 필요한 조건에만 있다: `not_default_branch`, `new_code_unavailable`, `not_measured`(건너뜀), `coverage_required_missing`(실패).
+- 3072바이트를 넘으면 `metrics`를 `null`, `truncated`를 `true`로 한다. `conditions`는 줄이지 않는다.
+- 쓰지 못하면 경고만 내고 판정과 종료 코드는 바꾸지 않는다. 종료 코드 2로 끝나면 없을 수 있다.
+- 같은 `v`에서 필드가 늘 수 있으므로 모르는 필드와 `reason`은 무시한다. 뜻이 바뀌거나 필드가 없어지면 `v`를 올린다.
+
+## 11. 예시 파일
 
 `qualgate init-config`가 만드는 기본 파일과 `tests/fixtures/config/good/`을 예시로 쓴다. 가장 작은 정상 설정은 다음과 같다.
 
